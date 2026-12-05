@@ -164,9 +164,6 @@ func (k *keySet) set(text string) error {
 		if err != nil {
 			return fmt.Errorf("bad key line %q: %w", line, err)
 		}
-		if pk.Type() != ssh.KeyAlgoED25519 {
-			return fmt.Errorf("only ssh-ed25519 phone keys are supported, got %s", pk.Type())
-		}
 		keys = append(keys, pk)
 	}
 	k.mu.Lock()

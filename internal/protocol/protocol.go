@@ -85,9 +85,10 @@ type CreateResponse struct {
 // RequestState is returned by the agent's long-polls, for a signature request
 // or for its enrollment.
 type RequestState struct {
-	ID        string `json:"id"`
-	Status    string `json:"status"`
-	Signature []byte `json:"signature,omitempty"` // raw 64-byte ed25519 signature
+	ID     string `json:"id"`
+	Status string `json:"status"`
+	// Signature is the blob of an SSH signature whose format is the key's type.
+	Signature []byte `json:"signature,omitempty"`
 }
 
 // EnrollRequest is POSTed, without a token, to /api/devbox/enroll by

@@ -16,7 +16,7 @@
           root = ./.;
           fileset = pkgs.lib.fileset.unions [ ./go.mod ./go.sum ./cmd ./internal ./web ];
         };
-        vendorHash = "sha256-jR72jh6BY9G5zVY1s5pPlv+4xiUprdBn16HwSipkv/Q=";
+        vendorHash = "sha256-b4UPDAHNlQNmJM5PzTpAr3r51eqH9JRf+s6JFz/Zp2A=";
         env.CGO_ENABLED = "0";
         ldflags = [ "-s" "-w" ];
         meta = pkgs.lib.optionalAttrs (mainProgram != null) { inherit mainProgram; };

@@ -312,7 +312,7 @@ func (c *connAgent) phoneSign(key ssh.PublicKey, data []byte) (*ssh.Signature, e
 	if st.Status != protocol.StatusSigned {
 		return nil, fmt.Errorf("request %s %s", created.ID, st.Status)
 	}
-	sig := &ssh.Signature{Format: ssh.KeyAlgoED25519, Blob: st.Signature}
+	sig := &ssh.Signature{Format: key.Type(), Blob: st.Signature}
 	if err := key.Verify(data, sig); err != nil {
 		return nil, fmt.Errorf("request %s: backend returned a signature that doesn't verify: %w", created.ID, err)
 	}

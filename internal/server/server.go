@@ -4,7 +4,6 @@ package server
 
 import (
 	"context"
-	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -271,16 +270,22 @@ func decode(r *http.Request, v any) error {
 	return nil
 }
 
-func parseEd25519(authorized string) (ssh.PublicKey, ed25519.PublicKey, error) {
+func parseKey(authorized string) (ssh.PublicKey, error) {
 	k, _, _, _, err := ssh.ParseAuthorizedKey([]byte(authorized))
 	if err != nil {
-		return nil, nil, errorf(http.StatusBadRequest, "bad public key: %v", err)
+		return nil, errorf(http.StatusBadRequest, "bad public key: %v", err)
 	}
-	ck, ok := k.(ssh.CryptoPublicKey)
-	if !ok || k.Type() != ssh.KeyAlgoED25519 {
-		return nil, nil, errorf(http.StatusBadRequest, "only ssh-ed25519 keys are supported")
+	if k.Type() != ssh.KeyAlgoED25519 {
+		return nil, errorf(http.StatusBadRequest, "only ssh-ed25519 keys are supported")
 	}
-	return k, ck.CryptoPublicKey().(ed25519.PublicKey), nil
+	return k, nil
+}
+
+// verify checks a signature the page made with k. The page sends the blob of
+// the key's SSH signature, whose format for every key type phonekey derives
+// is the key type itself.
+func verify(k ssh.PublicKey, data, sig []byte) bool {
+	return k.Verify(data, &ssh.Signature{Format: k.Type(), Blob: sig}) == nil
 }
 
 // normalizeKey drops any comment from an authorized_keys line.
@@ -324,7 +329,7 @@ func (s *Server) createRequest(w http.ResponseWriter, r *http.Request, d *store.
 		s.fail(w, r, err)
 		return
 	}
-	k, _, err := parseEd25519(req.PublicKey)
+	k, err := parseKey(req.PublicKey)
 	if err != nil {
 		s.fail(w, r, err)
 		return
@@ -675,11 +680,11 @@ func (s *Server) nonce(w http.ResponseWriter, r *http.Request) {
 
 // checkAuth verifies a nonce signature and returns the normalized key.
 func (s *Server) checkAuth(r *http.Request, publicKey, nonce string, sig []byte) (ssh.PublicKey, error) {
-	k, pub, err := parseEd25519(publicKey)
+	k, err := parseKey(publicKey)
 	if err != nil {
 		return nil, err
 	}
-	if !ed25519.Verify(pub, protocol.AuthMessage(nonce), sig) {
+	if !verify(k, protocol.AuthMessage(nonce), sig) {
 		return nil, errorf(http.StatusUnauthorized, "signature does not verify")
 	}
 	ok, err := s.store.ConsumeNonce(r.Context(), nonce)
@@ -1026,12 +1031,12 @@ func (s *Server) submitSignature(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	_, pub, err := parseEd25519(req.PublicKey)
+	k, err := parseKey(req.PublicKey)
 	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	if !ed25519.Verify(pub, req.Data, sub.Signature) {
+	if !verify(k, req.Data, sub.Signature) {
 		s.fail(w, r, errorf(http.StatusBadRequest, "signature does not verify against %s", req.Fingerprint))
 		return
 	}
