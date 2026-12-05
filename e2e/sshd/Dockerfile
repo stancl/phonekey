@@ -1,6 +1,8 @@
 # Throwaway git server for the e2e tests: user "git" with git-shell, one bare
 # repo at /srv/repo.git, keys from /etc/ssh/authorized_keys/git (mounted).
-FROM alpine:3.22
+# Edge, for an OpenSSH recent enough for every key type phonekey derives
+# (ssh-mldsa44-ed25519 needs 10.6).
+FROM alpine:edge
 RUN apk add --no-cache openssh-server git \
  && adduser -D -s /usr/bin/git-shell git \
  && sed -i 's/^git:!/git:*/' /etc/shadow \

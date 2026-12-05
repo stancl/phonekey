@@ -23,9 +23,8 @@ import (
 	"testing"
 	"time"
 
-	"golang.org/x/crypto/ssh"
-
 	"phonekey/internal/agent"
+	"phonekey/internal/keyderive"
 	"phonekey/internal/protocol"
 	"phonekey/internal/server"
 	"phonekey/internal/sim"
@@ -35,17 +34,19 @@ import (
 const image = "phonekey-e2e-sshd"
 
 type harness struct {
-	t        *testing.T
-	dir      string
-	url      string
-	store    *store.Store
-	phone    *sim.Phone
-	token    string
-	sock     string
-	pubFile  string
-	port     string
-	env      []string
-	approver *approver
+	t          *testing.T
+	dir        string
+	url        string
+	store      *store.Store
+	phone      *sim.Phone
+	token      string
+	sock       string
+	pubFile    string            // the most preferred key's
+	keyFiles   map[string]string // by key type
+	port       string
+	env        []string
+	knownHosts string
+	approver   *approver
 }
 
 // approver plays the phone: it watches the event stream and applies policy
@@ -123,17 +124,29 @@ func newHarness(t *testing.T, deadline time.Duration) *harness {
 	if err := h.phone.Pair(ctx, code, "e2e phone"); err != nil {
 		t.Fatal(err)
 	}
-	// The key GitHub gets. The sshd container's OpenSSH (Alpine 3.22)
-	// predates ssh-mldsa44-ed25519, so it couldn't take the most preferred.
-	phoneKey := h.phone.PublicKeyOfType(ssh.KeyAlgoECDSA384)
-	h.pubFile = filepath.Join(h.dir, "phone.pub")
-	os.WriteFile(h.pubFile, []byte(phoneKey+" phonekey\n"), 0o644)
-	os.WriteFile(filepath.Join(h.dir, "allowed_signers"), []byte("test@example.com "+phoneKey+"\n"), 0o644)
+	// A file for each of the phone's keys. Unless a test picks another one,
+	// ssh, git and jj use the most preferred.
+	var phoneKeys []agent.Key
+	var authorized, allowed strings.Builder
+	h.keyFiles = map[string]string{}
+	for _, s := range h.phone.Keys {
+		line := keyderive.AuthorizedKey(s.PublicKey())
+		file := filepath.Join(h.dir, s.PublicKey().Type()+".pub")
+		os.WriteFile(file, []byte(line+" phonekey\n"), 0o644)
+		h.keyFiles[s.PublicKey().Type()] = file
+		phoneKeys = append(phoneKeys, agent.Key{PublicKey: s.PublicKey()})
+		authorized.WriteString(line + "\n")
+		allowed.WriteString("test@example.com " + line + "\n")
+	}
+	h.pubFile = h.keyFiles[h.phone.Keys[0].PublicKey().Type()]
+	os.WriteFile(filepath.Join(h.dir, "allowed_signers"), []byte(allowed.String()), 0o644)
 
 	// sshd container
-	cmdOut(t, "docker", "build", "-q", "-t", image, filepath.Join(repoRoot(t), "e2e", "sshd"))
+	// --load: with buildx's docker-container driver, the image only reaches
+	// `docker run` this way.
+	cmdOut(t, "docker", "build", "-q", "--load", "-t", image, filepath.Join(repoRoot(t), "e2e", "sshd"))
 	authKeys := filepath.Join(h.dir, "authorized_keys")
-	os.WriteFile(authKeys, []byte(phoneKey+"\n"), 0o644)
+	os.WriteFile(authKeys, []byte(authorized.String()), 0o644)
 	name := fmt.Sprintf("phonekey-e2e-%d", time.Now().UnixNano())
 	cmdOut(t, "docker", "run", "-d", "--rm", "--name", name, "-p", "127.0.0.1::22",
 		"-v", authKeys+":/etc/ssh/authorized_keys/git:ro", image)
@@ -151,7 +164,6 @@ func newHarness(t *testing.T, deadline time.Duration) *harness {
 	waitTCP(t, "127.0.0.1:"+h.port)
 
 	// Agent
-	pk, _, _, _, _ := ssh.ParseAuthorizedKey([]byte(phoneKey))
 	h.sock = filepath.Join(h.dir, "agent.sock")
 	ln, err := net.Listen("unix", h.sock)
 	if err != nil {
@@ -160,7 +172,7 @@ func newHarness(t *testing.T, deadline time.Duration) *harness {
 	t.Cleanup(func() { ln.Close() })
 	a := agent.New(agent.Config{
 		Backend:            &agent.Backend{URL: ts.URL, Token: h.token},
-		Keys:               func() []agent.Key { return []agent.Key{{PublicKey: pk}} },
+		Keys:               func() []agent.Key { return phoneKeys },
 		Deadline:           deadline,
 		RequireSessionBind: true,
 		RequireKnownHost:   true,
@@ -185,15 +197,14 @@ func newHarness(t *testing.T, deadline time.Duration) *harness {
 [init]
 	defaultBranch = main
 `, h.pubFile, filepath.Join(h.dir, "allowed_signers"))), 0o644)
-	sshCmd := fmt.Sprintf("ssh -F /dev/null -o UserKnownHostsFile=%s -o GlobalKnownHostsFile=/dev/null "+
-		"-o IdentitiesOnly=yes -i %s -o IdentityAgent=%s -o BatchMode=yes", knownHosts, h.pubFile, h.sock)
+	h.knownHosts = knownHosts
 	h.env = []string{
 		"PATH=" + os.Getenv("PATH"),
 		"HOME=" + home,
 		"XDG_CONFIG_HOME=" + filepath.Join(home, ".config"),
 		"GIT_CONFIG_GLOBAL=" + gitconfig,
 		"GIT_CONFIG_NOSYSTEM=1",
-		"GIT_SSH_COMMAND=" + sshCmd,
+		"GIT_SSH_COMMAND=" + h.sshCommand(h.pubFile),
 		"SSH_AUTH_SOCK=" + h.sock,
 		"JJ_CONFIG=" + filepath.Join(h.dir, "jj.toml"),
 		"TZ=UTC",
@@ -228,6 +239,12 @@ func newHarness(t *testing.T, deadline time.Duration) *harness {
 		return nil
 	})
 	return h
+}
+
+// sshCommand is the ssh command line git uses, logging in with the given key.
+func (h *harness) sshCommand(pubFile string) string {
+	return fmt.Sprintf("ssh -F /dev/null -o UserKnownHostsFile=%s -o GlobalKnownHostsFile=/dev/null "+
+		"-o IdentitiesOnly=yes -i %s -o IdentityAgent=%s -o BatchMode=yes", h.knownHosts, pubFile, h.sock)
 }
 
 func (h *harness) remote() string {

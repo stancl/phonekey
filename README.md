@@ -898,15 +898,18 @@ nix flake check                # the unit tests in Nix's sandbox, with the packa
 `e2e/` runs everything for real, with a temporary `HOME`, `GIT_CONFIG_GLOBAL`,
 `JJ_CONFIG` and explicit ssh options, so the host's own setup is never touched:
 
-- **`TestGit`, `TestJJ`, `TestCancelAndDeadline`** use OpenSSH, git and jj
-  against a throwaway sshd container (`e2e/sshd`), with `internal/sim` approving.
-  They use the P-384 key, the one GitHub gets: the container's OpenSSH (Alpine
-  3.22's 10.0) predates `ssh-mldsa44-ed25519`. They cover:
-  - clone, signed commit and tag, push and deny
-  - the shared scope of a 3-commit `git rebase -S`
-  - `jj git push` with sign-on-push: 2 signatures plus 1 login in one scope,
-    commit subjects and change ids through the shim, `jj log` reporting `good`
-  - cancelling with Ctrl-C, and the agent deadline
+- **`TestKeyTypes`, `TestGit`, `TestJJ`, `TestCancelAndDeadline`** use OpenSSH,
+  git and jj against a throwaway sshd container (`e2e/sshd`, Alpine edge for an
+  OpenSSH new enough for every key type), with `internal/sim` approving. They
+  cover:
+  - a login and a file signature with a key of each type
+  - with the most preferred key:
+    - clone, signed commit and tag, push and deny
+    - the shared scope of a 3-commit `git rebase -S`
+    - `jj git push` with sign-on-push: 2 signatures plus 1 login in one scope,
+      commit subjects and change ids through the shim, `jj log` reporting
+      `good`
+    - cancelling with Ctrl-C, and the agent deadline
 - **`TestBrowser`** drives the real page in headless Chromium, with a virtual
   authenticator that supports PRF:
   - pairing, and the JS key types and derivations matching Go
@@ -969,8 +972,6 @@ bin/phonekey-sim watch --ask
   (`github/ssh_data`) added it in December 2026 (`github/ssh_data#92`), but
   GitHub doesn't accept such keys yet. Once it does, that key can replace the P-384 one
   there.
-- **Logins with `ssh-mldsa44-ed25519` in the e2e tests.** The sshd container
-  needs OpenSSH 10.6 or later, which no Alpine release has yet (only edge).
 - **The PRF salt's name.** It's `phonekey/ssh-ed25519/v1` for every key type,
   because renaming it would change every derived key. A new salt would mean
   registering every passkey's keys again, and replacing them on GitHub. Marked

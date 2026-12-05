@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"phonekey/internal/keyderive"
 	"phonekey/internal/protocol"
 	"phonekey/internal/sshwire"
 )
@@ -25,6 +26,39 @@ func expectKinds(t *testing.T, reqs []protocol.WebRequest, kinds ...string) {
 	}
 	if !slices.Equal(got, kinds) {
 		t.Fatalf("requests: got kinds %v, want %v", got, kinds)
+	}
+}
+
+// TestKeyTypes logs in and signs a file with a key of each type, through
+// the agent, checked by OpenSSH on both ends.
+func TestKeyTypes(t *testing.T) {
+	h := newHarness(t, 20*time.Second)
+	msg := filepath.Join(h.dir, "message")
+	os.WriteFile(msg, []byte("signed with every key type\n"), 0o644)
+	for _, typ := range keyderive.Types {
+		pub := h.keyFiles[typ.Name]
+		want, _ := os.ReadFile(pub)
+
+		ls := h.command(context.Background(), h.dir, "git", "ls-remote", h.remote())
+		ls.Env = append(ls.Env, "GIT_SSH_COMMAND="+h.sshCommand(pub))
+		if out, err := ls.CombinedOutput(); err != nil {
+			t.Fatalf("%s login: %v\n%s", typ.Name, err, out)
+		}
+		reqs := h.approver.take()
+		expectKinds(t, reqs, sshwire.KindUserauth)
+		if !strings.HasPrefix(string(want), reqs[0].PublicKey+" ") {
+			t.Fatalf("%s login used %s", typ.Name, reqs[0].PublicKey)
+		}
+
+		h.run(h.dir, "ssh-keygen", "-Y", "sign", "-f", pub, "-n", "file", msg)
+		expectKinds(t, h.approver.take(), sshwire.KindSSHSig)
+		verify := h.command(context.Background(), h.dir, "ssh-keygen", "-Y", "verify",
+			"-f", filepath.Join(h.dir, "allowed_signers"), "-I", "test@example.com", "-n", "file", "-s", msg+".sig")
+		verify.Stdin, _ = os.Open(msg)
+		if out, err := verify.CombinedOutput(); err != nil {
+			t.Fatalf("%s signature: %v\n%s", typ.Name, err, out)
+		}
+		os.Remove(msg + ".sig")
 	}
 }
 

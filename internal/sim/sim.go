@@ -57,16 +57,6 @@ func (p *Phone) PublicKey() string {
 	return keyderive.AuthorizedKey(p.Keys[0].PublicKey())
 }
 
-// PublicKeyOfType returns the phone's key of the given type, or "".
-func (p *Phone) PublicKeyOfType(keyType string) string {
-	for _, s := range p.Keys {
-		if s.PublicKey().Type() == keyType {
-			return keyderive.AuthorizedKey(s.PublicKey())
-		}
-	}
-	return ""
-}
-
 // key returns the phone's key with the given authorized_keys line.
 func (p *Phone) key(authorized string) ssh.Signer {
 	for _, s := range p.Keys {
