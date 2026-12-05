@@ -960,6 +960,14 @@ bin/phonekey-sim watch --ask
   agent module). Nothing re-checks the isolation automatically, though, and the
   `serve.httpsPort` helper hasn't run yet. A `runNixOSTest` VM test would cover
   both; it needs KVM, e.g. in CI (GitHub's Linux runners have it).
+- **Push subscriptions outlive the login that made them.** A subscription
+  belongs to the key the page logged in with, not to the session, so it keeps
+  getting notifications (dev box names, request summaries, enrollment codes)
+  after the session ends, until the passkey is removed. A stolen session
+  cookie could register a subscription of its own that keeps working after
+  the session expires. Tying subscriptions to sessions would end that, and the
+  page already registers its subscription again after each login. It needs a
+  schema migration.
 - **Showing a range before approving.** A grant signs commits you only see
   afterwards. For `jj sign -r X`, the agent knows the command line and its
   working directory. It could run `jj log -r X --ignore-working-copy` there and
