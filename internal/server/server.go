@@ -805,7 +805,11 @@ func (s *Server) pair(w http.ResponseWriter, r *http.Request) {
 	// A one-time code from `phonekeyd pair-code`, or a logged-in session
 	// approved with a registered passkey (e.g. adding a second provider).
 	if _, loggedIn := s.sessionKeyID(r); loggedIn && req.Code == "" {
-		if _, err := s.checkApproval(r, req.Approval, protocol.PurposeApprovePairing(req.Nonce)); err != nil {
+		var fingerprints []string
+		for _, k := range keys {
+			fingerprints = append(fingerprints, ssh.FingerprintSHA256(k))
+		}
+		if _, err := s.checkApproval(r, req.Approval, protocol.PurposeApprovePairing(fingerprints)); err != nil {
 			s.fail(w, r, err)
 			return
 		}

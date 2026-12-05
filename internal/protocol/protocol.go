@@ -3,6 +3,7 @@
 package protocol
 
 import (
+	"slices"
 	"strings"
 	"unicode"
 
@@ -175,9 +176,11 @@ const (
 	PurposeAddKeys = "add keys"
 )
 
-// PurposeApprovePairing approves registering the keys of the proof with the
-// given nonce.
-func PurposeApprovePairing(nonce string) string { return "approve pairing " + nonce }
+// PurposeApprovePairing approves registering the keys with the given
+// fingerprints, in any order.
+func PurposeApprovePairing(fingerprints []string) string {
+	return "approve pairing " + strings.Join(slices.Sorted(slices.Values(fingerprints)), " ")
+}
 
 func PurposeRemovePasskey(fingerprint string) string { return "remove passkey " + fingerprint }
 

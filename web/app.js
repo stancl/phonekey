@@ -192,10 +192,11 @@ async function pair(create) {
   const { prf, credentialId } = create ? await createPRF(label) : await getPRF();
   const keyring = await deriveKeys(prf);
   try {
-    const p = await proof(keyring, "pair");
-    // Without a code, a passkey that's already registered approves the new one.
-    const approved = code ? null : await approval(`approve pairing ${p.nonce}`);
-    await api("POST", "/api/web/pair", { code, label, credential_id: credentialId, approval: approved, ...p });
+    // Without a code, a passkey that's already registered approves the new
+    // one's keys.
+    const fingerprints = keyring.keys.map((k) => k.fingerprint).sort();
+    const approved = code ? null : await approval(`approve pairing ${fingerprints.join(" ")}`);
+    await api("POST", "/api/web/pair", { code, label, credential_id: credentialId, approval: approved, ...(await proof(keyring, "pair")) });
   } finally {
     keyring.wipe();
   }

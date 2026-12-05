@@ -225,23 +225,31 @@ func TestWebAuth(t *testing.T) {
 	}, nil); err == nil || !strings.Contains(err.Error(), "403") {
 		t.Fatalf("pairing without approval: %v", err)
 	}
-	// An approval names the pairing it approves.
-	if proof, err = newKey.ProofVia(ctx, other, protocol.PurposePair); err != nil {
-		t.Fatal(err)
+	// An approval names the keys it approves: one for newKey's doesn't pair
+	// anyone else's.
+	fingerprints := func(p *sim.Phone) []string {
+		var out []string
+		for _, s := range p.Keys {
+			out = append(out, ssh.FingerprintSHA256(s.PublicKey()))
+		}
+		return out
 	}
-	approval, err := other.Proof(ctx, protocol.PurposeApprovePairing("another pairing's nonce"))
+	approval, err := other.Proof(ctx, protocol.PurposeApprovePairing(fingerprints(newKey)))
 	if err != nil {
 		t.Fatal(err)
 	}
+	if proof, err = third.ProofVia(ctx, other, protocol.PurposePair); err != nil {
+		t.Fatal(err)
+	}
 	if err := other.Post(ctx, "/api/web/pair", protocol.PairRequest{
-		Label: "misapproved", CredentialID: newKey.CredentialID, Proof: *proof, Approval: approval,
+		Label: "misapproved", CredentialID: third.CredentialID, Proof: *proof, Approval: approval,
 	}, nil); err == nil || !strings.Contains(err.Error(), "401") {
-		t.Fatalf("pairing approved for another one: %v", err)
+		t.Fatalf("pairing keys approved for another passkey: %v", err)
 	}
 	if proof, err = newKey.ProofVia(ctx, other, protocol.PurposePair); err != nil {
 		t.Fatal(err)
 	}
-	if approval, err = other.Proof(ctx, protocol.PurposeApprovePairing(proof.Nonce)); err != nil {
+	if approval, err = other.Proof(ctx, protocol.PurposeApprovePairing(fingerprints(newKey))); err != nil {
 		t.Fatal(err)
 	}
 	if err := other.Post(ctx, "/api/web/pair", protocol.PairRequest{

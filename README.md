@@ -631,7 +631,7 @@ deletes resolved ones after `--retention` (7 days).
 - **Pairing** registers a new passkey's keys. It needs a one-time code from
   `pair-code`, or an existing session plus an *approval*: the same signatures
   over a fresh nonce, with at least one registered key among them, for a
-  purpose naming what they approve (here, the new keys' nonce). Removing a
+  purpose naming what they approve (here, the new keys' fingerprints). Removing a
   passkey and approving a dev box's enrollment need an approval too, and
   adding a passkey's missing keys needs one from that passkey. A session
   cookie on its own can read and deny requests and enrollments and remove dev
