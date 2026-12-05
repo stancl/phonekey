@@ -228,7 +228,7 @@ func TestWebAuth(t *testing.T) {
 		t.Fatalf("pairing without approval: %v", err)
 	}
 	// An approval names the keys it approves: one for newKey's doesn't pair
-	// anyone else's.
+	// them with one of them swapped for another passkey's.
 	fingerprints := func(p *sim.Phone) []string {
 		var out []string
 		for _, s := range p.Keys {
@@ -240,13 +240,15 @@ func TestWebAuth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if proof, err = third.ProofVia(ctx, other, protocol.PurposePair); err != nil {
+	swapped := sim.New(e.url, []byte("added while logged in, approved."))
+	swapped.Keys[len(swapped.Keys)-1] = third.Keys[len(third.Keys)-1]
+	if proof, err = swapped.ProofVia(ctx, other, protocol.PurposePair); err != nil {
 		t.Fatal(err)
 	}
 	if err := other.Post(ctx, "/api/web/pair", protocol.PairRequest{
-		Label: "misapproved", CredentialID: third.CredentialID, Proof: *proof, Approval: approval,
+		Label: "misapproved", CredentialID: swapped.CredentialID, Proof: *proof, Approval: approval,
 	}, nil); err == nil || !strings.Contains(err.Error(), "401") {
-		t.Fatalf("pairing keys approved for another passkey: %v", err)
+		t.Fatalf("pairing keys approved for others: %v", err)
 	}
 	if proof, err = newKey.ProofVia(ctx, other, protocol.PurposePair); err != nil {
 		t.Fatal(err)
@@ -447,6 +449,8 @@ func TestPairAgain(t *testing.T) {
 	if err := other.Pair(ctx, code, "second"); err != nil {
 		t.Fatal(err)
 	}
+	// On another device, so that only the new pairing's cookie can count.
+	other = sim.New(e.url, []byte("another passkey's prf output!!!!"))
 	code, _ = e.store.NewPairCode(ctx, time.Minute)
 	if err := other.Pair(ctx, code, "second"); err != nil {
 		t.Fatal(err)
