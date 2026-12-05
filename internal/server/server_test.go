@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -605,8 +606,10 @@ func TestRemoveStalePasskey(t *testing.T) {
 	if replacement.ID != removed.ID {
 		t.Fatalf("ids weren't reused (%d, %d); the test needs them to be", removed.ID, replacement.ID)
 	}
-	if err := e.phone.RemovePasskey(ctx, removed.Fingerprint); err == nil || !strings.Contains(err.Error(), "404") {
-		t.Fatalf("removing the removed passkey again: %v", err)
+	for _, ref := range []string{removed.Fingerprint, strconv.FormatInt(removed.ID, 10)} {
+		if err := e.phone.RemovePasskey(ctx, ref); err == nil || !strings.Contains(err.Error(), "404") {
+			t.Fatalf("removing the removed passkey again by %s: %v", ref, err)
+		}
 	}
 	if _, err := e.store.KeyByPublicKey(ctx, replacement.PublicKey); err != nil {
 		t.Fatalf("replacement: %v", err)

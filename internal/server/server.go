@@ -906,7 +906,13 @@ func (s *Server) removePasskey(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
+	// Only by fingerprint: unlike ids, fingerprints aren't reused once a
+	// passkey is removed.
 	fingerprint := r.PathValue("fingerprint")
+	if !strings.HasPrefix(fingerprint, "SHA256:") {
+		s.fail(w, r, store.ErrNotFound)
+		return
+	}
 	if _, err := s.checkApproval(r, req.Approval, protocol.PurposeRemovePasskey(fingerprint)); err != nil {
 		s.fail(w, r, err)
 		return
