@@ -749,7 +749,7 @@ async function removePasskey(p) {
   lines.push("", "The passkey itself stays in your password manager, and its keys on GitHub if you added them there.");
   lines.push("", "You'll confirm with a passkey.");
   if (!confirm(lines.join("\n"))) return;
-  await api("DELETE", `/api/web/keys/${p.keys[0].id}`, { approval: await approval() });
+  await api("DELETE", `/api/web/keys/${encodeURIComponent(p.keys[0].fingerprint)}`, { approval: await approval() });
   await loadConfig();
   if (!state.config.logged_in) {
     state.events?.close();

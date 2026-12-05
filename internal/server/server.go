@@ -177,7 +177,7 @@ func (s *Server) routes() {
 	m.HandleFunc("POST /api/web/requests/{id}/signature", s.sameOrigin(s.session(s.submitSignature)))
 	m.HandleFunc("POST /api/web/requests/{id}/deny", s.sameOrigin(s.session(s.denyRequest)))
 	m.HandleFunc("POST /api/web/keys", s.sameOrigin(s.session(s.addKeys)))
-	m.HandleFunc("DELETE /api/web/keys/{id}", s.sameOrigin(s.session(s.removePasskey)))
+	m.HandleFunc("DELETE /api/web/keys/{fingerprint}", s.sameOrigin(s.session(s.removePasskey)))
 	m.HandleFunc("GET /api/web/devboxes", s.session(s.listDevboxes))
 	m.HandleFunc("DELETE /api/web/devboxes/{id}", s.sameOrigin(s.session(s.removeDevbox)))
 	m.HandleFunc("GET /api/web/enrollments", s.session(s.listEnrollments))
@@ -900,7 +900,7 @@ func (s *Server) removePasskey(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	removed, err := s.store.RemovePasskey(r.Context(), r.PathValue("id"))
+	removed, err := s.store.RemovePasskey(r.Context(), r.PathValue("fingerprint"))
 	if errors.Is(err, store.ErrLastPasskey) {
 		s.fail(w, r, errorf(http.StatusConflict, "%v", err))
 		return

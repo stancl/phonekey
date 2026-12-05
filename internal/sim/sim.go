@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"golang.org/x/crypto/ssh"
@@ -192,14 +193,14 @@ func (p *Phone) AddKeys(ctx context.Context) error {
 	return p.do(ctx, http.MethodPost, "/api/web/keys", proof, nil)
 }
 
-// RemovePasskey removes a registered passkey, given the id of one of its
-// keys, approved with this phone's keys.
-func (p *Phone) RemovePasskey(ctx context.Context, id int64) error {
+// RemovePasskey removes a registered passkey, given the fingerprint of one
+// of its keys, approved with this phone's keys.
+func (p *Phone) RemovePasskey(ctx context.Context, fingerprint string) error {
 	a, err := p.Proof(ctx)
 	if err != nil {
 		return err
 	}
-	return p.do(ctx, http.MethodDelete, fmt.Sprintf("/api/web/keys/%d", id), protocol.Approved{Approval: a}, nil)
+	return p.do(ctx, http.MethodDelete, "/api/web/keys/"+url.PathEscape(fingerprint), protocol.Approved{Approval: a}, nil)
 }
 
 func (p *Phone) Login(ctx context.Context) error {

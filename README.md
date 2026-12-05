@@ -614,8 +614,8 @@ deletes resolved ones after `--retention` (7 days).
   - `nonce`, `login`, `pair`, `logout`
   - `requests`, `history`, `events` (SSE)
   - `requests/{id}/signature`, `requests/{id}/deny`
-  - `keys` (POST: add a passkey's missing keys), `keys/{id}` (DELETE: remove
-    the key's passkey)
+  - `keys` (POST: add a passkey's missing keys), `keys/{fingerprint}` (DELETE:
+    remove the key's passkey)
   - `devboxes`, `devboxes/{id}` (DELETE)
   - `enrollments`, `enrollments/{id}/approve`, `enrollments/{id}/deny`
   - `push/subscribe`, `push/test`

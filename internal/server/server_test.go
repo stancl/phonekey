@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -504,10 +505,10 @@ func TestRemovePasskey(t *testing.T) {
 	// A session cookie alone can't remove keys. Any one of a passkey's keys
 	// names the passkey.
 	last := target[len(target)-1]
-	if err := e.phone.Delete(ctx, fmt.Sprintf("/api/web/keys/%d", last.ID)); err == nil {
+	if err := e.phone.Delete(ctx, "/api/web/keys/"+url.PathEscape(last.Fingerprint)); err == nil {
 		t.Fatal("removed a key without a passkey approval")
 	}
-	if err := e.phone.RemovePasskey(ctx, last.ID); err != nil {
+	if err := e.phone.RemovePasskey(ctx, last.Fingerprint); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -541,8 +542,44 @@ func TestRemovePasskey(t *testing.T) {
 
 	// The last passkey stays.
 	cfg, _ = e.phone.Config(ctx)
-	if err := e.phone.RemovePasskey(ctx, cfg.Keys[0].ID); err == nil || !strings.Contains(err.Error(), "409") {
+	if err := e.phone.RemovePasskey(ctx, cfg.Keys[0].Fingerprint); err == nil || !strings.Contains(err.Error(), "409") {
 		t.Fatalf("removing the last passkey: %v", err)
+	}
+}
+
+// Row ids are reused, so a page that hasn't caught up with a passkey's
+// removal could name its replacement by id. Fingerprints aren't reused.
+func TestRemoveStalePasskey(t *testing.T) {
+	e := setup(t, server.Config{})
+	ctx := context.Background()
+	if err := e.phone.Login(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pair := func(prf, label string) *protocol.WebKey {
+		code, _ := e.store.NewPairCode(ctx, time.Minute)
+		p := sim.New(e.url, []byte(prf))
+		if err := p.Pair(ctx, code, label); err != nil {
+			t.Fatal(err)
+		}
+		k, err := e.store.KeyByPublicKey(ctx, p.PublicKey())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	removed := pair("a passkey removed from elsewhere", "removed")
+	if err := e.phone.RemovePasskey(ctx, removed.Fingerprint); err != nil {
+		t.Fatal(err)
+	}
+	replacement := pair("its replacement, with the old id", "replacement")
+	if replacement.ID != removed.ID {
+		t.Fatalf("ids weren't reused (%d, %d); the test needs them to be", removed.ID, replacement.ID)
+	}
+	if err := e.phone.RemovePasskey(ctx, removed.Fingerprint); err == nil || !strings.Contains(err.Error(), "404") {
+		t.Fatalf("removing the removed passkey again: %v", err)
+	}
+	if _, err := e.store.KeyByPublicKey(ctx, replacement.PublicKey); err != nil {
+		t.Fatalf("replacement: %v", err)
 	}
 }
 
