@@ -22,9 +22,9 @@ import (
 
 var ErrNotFound = errors.New("not found")
 
-// ErrLastKey is returned when removing the only registered key, which would
-// leave no way to log in without a new pairing code.
-var ErrLastKey = errors.New("can't remove the last key")
+// ErrLastPasskey is returned when removing the only registered passkey,
+// which would leave no way to log in without a new pairing code.
+var ErrLastPasskey = errors.New("can't remove the last passkey")
 
 // ErrNotPending is returned when resolving a request or an enrollment that's
 // already resolved.
@@ -43,6 +43,8 @@ CREATE TABLE IF NOT EXISTS settings (
 	key   TEXT PRIMARY KEY,
 	value TEXT NOT NULL
 );
+-- One row per key. A passkey's keys, one of each type the page derives,
+-- share its credential_id.
 CREATE TABLE IF NOT EXISTS keys (
 	id            INTEGER PRIMARY KEY,
 	public_key    TEXT NOT NULL UNIQUE,
@@ -217,10 +219,11 @@ func (s *Store) Keys(ctx context.Context) ([]Key, error) {
 	return out, rows.Err()
 }
 
-// RemoveKey revokes a key, given its fingerprint or id: the sessions opened
-// with it and the push subscriptions made from them go with it (foreign
-// keys), and its pending requests are denied. The last key can't be removed.
-func (s *Store) RemoveKey(ctx context.Context, ref string) (*Key, error) {
+// RemovePasskey revokes a key and the other keys of its passkey, given the
+// fingerprint or id of any one of them: the sessions opened with them and
+// the push subscriptions made from those go too (foreign keys), and their
+// pending requests are denied. The last passkey can't be removed.
+func (s *Store) RemovePasskey(ctx context.Context, ref string) ([]Key, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -230,21 +233,38 @@ func (s *Store) RemoveKey(ctx context.Context, ref string) (*Key, error) {
 	if err != nil {
 		return nil, err
 	}
-	var count int
-	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM keys`).Scan(&count); err != nil {
+	const passkey = `(id = ? OR (credential_id != '' AND credential_id = ?))`
+	var others int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM keys WHERE NOT `+passkey, k.ID, k.CredentialID).Scan(&others); err != nil {
 		return nil, err
 	}
-	if count <= 1 {
-		return nil, ErrLastKey
+	if others == 0 {
+		return nil, ErrLastPasskey
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE requests SET status = ?, resolved_at = ? WHERE public_key = ? AND status = ?`,
-		protocol.StatusDenied, now(), k.PublicKey, protocol.StatusPending); err != nil {
+	rows, err := tx.QueryContext(ctx, `SELECT `+keyCols+` FROM keys WHERE `+passkey+` ORDER BY id`, k.ID, k.CredentialID)
+	if err != nil {
 		return nil, err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM keys WHERE id = ?`, k.ID); err != nil {
-		return nil, err
+	var removed []Key
+	for rows.Next() {
+		k, err := scanKey(rows)
+		if err != nil {
+			rows.Close()
+			return nil, err
+		}
+		removed = append(removed, *k)
 	}
-	return k, tx.Commit()
+	rows.Close()
+	for _, k := range removed {
+		if _, err := tx.ExecContext(ctx, `UPDATE requests SET status = ?, resolved_at = ? WHERE public_key = ? AND status = ?`,
+			protocol.StatusDenied, now(), k.PublicKey, protocol.StatusPending); err != nil {
+			return nil, err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM keys WHERE id = ?`, k.ID); err != nil {
+			return nil, err
+		}
+	}
+	return removed, tx.Commit()
 }
 
 // Dev boxes

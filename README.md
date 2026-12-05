@@ -6,16 +6,18 @@
 > keys that matter, read the parts that decide whether the key can leak and what
 > gets signed, under 1,000 lines:
 >
-> 1. **`web/app.js`:** `keyFromPRF`, `unlock`, `approval`, `signable`,
+> 1. **`web/app.js`:** `unlock`, `proof`, `approval`, `signable`,
 >    `signRequest`, `approve`, the grant functions (`startGrant`, `endGrant`,
 >    `runGrant`), and how request details are rendered (`h`, `renderDetails`,
 >    `renderContext`).
-> 2. **`web/ed25519.js` and `web/sshsig.js`:** key derivation, signing, and
->    the SSH wire encoding.
+> 2. **`web/keys.js`, `web/ed25519.js` and `web/sshsig.js`:** key derivation,
+>    signing, and the SSH wire encoding.
 > 3. **The top of `internal/server/server.go`:**
 >    - the routes, static file serving and the CSP
->    - the `sameOrigin` and `session` wrappers, and `checkApproval`
->    - `createRequest`, `submitSignature`, `pair` and `removeKey`
+>    - the `sameOrigin` and `session` wrappers, `checkProof` and
+>      `checkApproval`
+>    - `createRequest`, `submitSignature`, `pair`, `addKeys` and
+>      `removePasskey`
 >
 > If you deploy with the NixOS module, also check the `sandbox` settings in
 > `flake.nix`.
@@ -286,15 +288,16 @@ phonekey-agent --backend https://phonekey.<tailnet>.ts.net --token-file ~/.confi
 
 - **`--upstream`** also offers another agent's keys, e.g. a forwarded 1Password
   agent. Signing requests for those keys go to that agent unchanged.
-- **The phone key** comes from the backend, which hands it to registered dev
-  boxes. `--keys FILE` pins it instead.
+- **The phone keys** come from the backend, which hands them to registered dev
+  boxes. `--keys FILE` pins them instead.
 - **Export the public key** once, to point tools at. The agent lists the
-  phone keys with the comment `phonekey`, before any upstream keys:
+  phone keys before any upstream keys, each with the comment `phonekey` and the
+  label of its passkey (spaces become `_`), so `grep ' phonekey '` finds them
+  all and `grep ' phonekey iphone$'` one passkey's. The line's first word picks
+  the key type:
   ```sh
-  SSH_AUTH_SOCK=$XDG_RUNTIME_DIR/phonekey-agent.sock ssh-add -L | grep ' phonekey$' > ~/.ssh/phonekey.pub
+  SSH_AUTH_SOCK=$XDG_RUNTIME_DIR/phonekey-agent.sock ssh-add -L | grep '^ssh-ed25519 .* phonekey iphone$' > ~/.ssh/phonekey.pub
   ```
-  With several passkeys registered, keep the line whose fingerprint
-  (`ssh-keygen -lf`) matches the one the page shows.
 
 On NixOS, `phonekey.nixosModules.phonekey-agent` sets this up per user:
 `programs.phonekey-agent.users.<name> = { backend = …; upstream = …; }` gives
@@ -461,19 +464,25 @@ ln -sfn ~/.ssh/phonekey.pub ~/.ssh/active_auth.pub
   the command then fails. Ctrl-C on the dev box withdraws it.
 - **Recent** lists the last signatures: who approved each (you or a grant), the
   command, the dev box, and the full card details.
-- **Keys** (under *Notifications, grants and keys*) lists every registered key,
-  marks the one this device is logged in with, and counts its logins and
-  devices with notifications.
-  - **Remove** revokes a key: its logins end, so those devices are logged out
-    and stop getting notifications, and its pending requests are denied.
-  - Removing a key, or adding one without a pairing code, asks for a
+- **Passkeys** (under *Notifications, grants and keys*) lists every registered
+  passkey with its keys, marks the one this device is logged in with, and
+  counts its logins and devices with notifications. **Copy** copies a key's
+  line as the agent lists it.
+  - **Add …** shows up when a passkey lacks keys of some type, e.g. one paired
+    before that type existed. It takes one Face ID with that passkey, which
+    derives the missing keys and registers them.
+  - **Remove** revokes a passkey's keys: their logins end, so those devices are
+    logged out and stop getting notifications, and their pending requests are
+    denied.
+  - Removing a passkey, or adding one without a pairing code, asks for a
     registered passkey first. A session alone can't change the keys.
-  - Removing the key you're logged in with logs you out on this device, so to
-    clean up several keys, log in with the one you keep first.
-  - The last key can't be removed.
-  - The passkey itself stays in your password manager, and the key on GitHub
-    if you added it there; remove those separately.
-  - `phonekeyd keys rm` does the same from the command line.
+  - Removing the passkey you're logged in with logs you out on this device, so
+    to clean up several, log in with the one you keep first.
+  - The last passkey can't be removed.
+  - The passkey itself stays in your password manager, and its keys on GitHub
+    if you added them there; remove those separately.
+  - `phonekeyd keys rm`, given any one of a passkey's keys, does the same from
+    the command line.
 - **Dev boxes** lists the registered dev boxes, with when each was added and
   when its agent last reached the backend, and the command that enrolls
   another one.
@@ -486,9 +495,9 @@ ln -sfn ~/.ssh/phonekey.pub ~/.ssh/active_auth.pub
   unless you use *Approve + rest*.
 - **Agent log.** A refused signature shows up twice in the agent's log: once
   from phonekey-agent, once as `agent 13: …` from Go's ssh-agent library.
-- **Diagnostics** checks PRF and Ed25519 support, derives and shows the key
-  (should match on every device), and signs a test message. It prints a
-  snippet that verifies the signature with `ssh-keygen -Y verify`.
+- **Diagnostics** checks PRF and Ed25519 support, derives and shows the keys
+  (they should match on every device), and signs a test message with each. It
+  prints a snippet that verifies the signatures with `ssh-keygen -Y verify`.
 
 ## How it works
 
@@ -498,25 +507,31 @@ ln -sfn ~/.ssh/phonekey.pub ~/.ssh/active_auth.pub
         └──────── signature ◀──────────┘ ◀──────── signature ◀──────── page signs ◀── passkey PRF
 ```
 
-### The key
+### The keys
 
 1. **PRF.** The page calls WebAuthn with the PRF extension and a fixed salt
-   (`phonekey/ssh-ed25519/v1`). After user verification, the authenticator
-   returns 32 bytes: an HMAC keyed by a secret that belongs to the passkey. The
-   same passkey and salt always give the same bytes, and only pages on the
-   passkey's domain can ask.
-2. **Seed.** HKDF-SHA-256 with info `phonekey ssh-ed25519 seed v1` turns them
-   into an ed25519 seed. `web/ed25519.js deriveSeed` does this, and
-   `internal/keyderive` is a Go mirror used by tests and the simulator. A test
-   pins both to the same output.
-3. **Signing.** The page imports the seed into WebCrypto Ed25519, or into the
+   (`phonekey/ssh-ed25519/v1`, the same for every key type despite its name).
+   After user verification, the authenticator returns 32 bytes: an HMAC keyed
+   by a secret that belongs to the passkey. The same passkey and salt always
+   give the same bytes, and only pages on the passkey's domain can ask.
+2. **Key types.** `web/keys.js` lists the key types the page derives, most
+   preferred first; `internal/keyderive` is a Go mirror of the list and of
+   each derivation, used by tests and the simulator. A passkey has one key of
+   each type, all from one PRF output, so one Face ID covers all of them.
+3. **Seeds.** HKDF-SHA-256 over the PRF output, with an info string of the
+   type's own (e.g. `phonekey ssh-ed25519 seed v1`), gives each type an
+   independent seed. Tests pin the seeds, and the browser test checks that the
+   page derives the same keys as the Go mirror.
+4. **Ed25519.** The page imports the seed into WebCrypto Ed25519, or into the
    vendored `noble-ed25519` when WebCrypto fails the RFC 8032 test vectors.
    Every WebCrypto signature is also checked with noble and redone with noble
-   if it's wrong. Then the page signs and drops the key and the PRF output.
-4. **Unused passkey parts.** The passkey's own WebAuthn key pair is never used,
+   if it's wrong.
+5. **Signing.** The page derives the passkey's keys, signs with the one a
+   request names, and drops the keys and the PRF output.
+6. **Unused passkey parts.** The passkey's own WebAuthn key pair is never used,
    and assertions aren't verified. Only PRF matters.
-5. **Rotation.** Changing the salt (`phonekeyd serve --salt`) gives a new,
-   independent key from the same passkey.
+7. **Rotation.** Changing the salt (`phonekeyd serve --salt`) gives new,
+   independent keys from the same passkey.
 
 ### Request flow
 
@@ -531,8 +546,8 @@ ln -sfn ~/.ssh/phonekey.pub ~/.ssh/active_auth.pub
    signature. phonekeyd checks the signature against the registered key and
    marks the request `signed`.
 5. The agent's long-poll (`GET /api/devbox/requests/{id}?wait=25`) returns the
-   signature, and the agent hands it to the client as a normal `ssh-ed25519`
-   signature.
+   signature, and the agent hands it to the client as a normal SSH signature
+   of the key's type.
 
 Requests end as `signed`, `denied`, `expired` (past the deadline) or
 `cancelled` (the client disconnected). A sweeper expires overdue requests and
@@ -556,7 +571,8 @@ deletes resolved ones after `--retention` (7 days).
 | `cmd/phonekey-agent/enroll.go` | `phonekey-agent enroll`: asking the backend to register the dev box |
 | `cmd/phonekey-keygen` | the jj shim; also points git and jj at the agent's socket without `SSH_AUTH_SOCK` |
 | `web/app.js` | the page: pairing, login, approvals, dev box enrollments and removal, grants, push, Recent, diagnostics |
-| `web/ed25519.js`, `web/sshsig.js` | key derivation and signing; SSH wire encoding and SSHSIG armor |
+| `web/keys.js` | the key types, deriving a passkey's keys from its PRF output |
+| `web/ed25519.js`, `web/sshsig.js` | Ed25519 keys and signing; SSH wire encoding and SSHSIG armor |
 | `web/sw.js` | the service worker: shows a notification for every push, opens the request on click |
 | `web/vendor/noble-ed25519.js` | `@noble/ed25519` 3.2.0, unmodified (integrity hash in `web/vendor/README.md`) |
 | `internal/sim`, `cmd/phonekey-sim` | a fake approver for tests and manual testing (see [Development](#development)) |
@@ -583,33 +599,37 @@ deletes resolved ones after `--retention` (7 days).
   - `nonce`, `login`, `pair`, `logout`
   - `requests`, `history`, `events` (SSE)
   - `requests/{id}/signature`, `requests/{id}/deny`
-  - `keys/{id}` (DELETE)
+  - `keys` (POST: add a passkey's missing keys), `keys/{id}` (DELETE: remove
+    the key's passkey)
   - `devboxes`, `devboxes/{id}` (DELETE)
   - `enrollments`, `enrollments/{id}/approve`, `enrollments/{id}/deny`
   - `push/subscribe`, `push/test`
 
   All paths are under `/api/web/`.
-- **Logging in.** The page asks for a nonce and signs `phonekey-auth-v1\n<nonce>`
-  with the derived key. phonekeyd checks the signature against a registered key
-  and sets a 30-day `HttpOnly`, `SameSite=Strict` cookie. Listing requests
-  therefore needs no Face ID; signing always does.
-- **Pairing** registers a new key. It needs a one-time code from `pair-code`, or
-  an existing session plus an *approval*: a registered key's signature over a
-  fresh nonce. Removing a key and approving a dev box's enrollment need an
-  approval too. A session cookie on its own can read and deny requests and
-  enrollments and remove dev boxes, but can't change the registered keys or
-  add dev boxes.
+- **Logging in.** The page asks for a nonce, and every key it derives from the
+  passkey signs `phonekey-auth-v1\n<nonce>`. phonekeyd checks the signatures,
+  logs in with the passkey's most preferred registered key, and sets a 30-day
+  `HttpOnly`, `SameSite=Strict` cookie. Listing requests therefore needs no
+  Face ID; signing always does.
+- **Pairing** registers a new passkey's keys. It needs a one-time code from
+  `pair-code`, or an existing session plus an *approval*: the same signatures
+  over a fresh nonce, with at least one registered key among them. Removing a
+  passkey and approving a dev box's enrollment need an approval too, and
+  adding a passkey's missing keys needs one from that passkey. A session
+  cookie on its own can read and deny requests and enrollments and remove dev
+  boxes, but can't change the registered keys or add dev boxes.
 - **Enrollment codes.** The backend makes up a code for each enrollment and
   hands it to the dev box, which prints it, and to the page. Someone else
   asking at the same moment gets a different code.
-- **One user, many keys.** Any registered key can log in and sees everything.
-  Each web session, and each push subscription made from it, belongs to the
-  key that logged in. The page re-sends its existing subscription after each
-  login, so a device that switched passkeys isn't cut off when the old key is
-  removed. A subscription made for another backend's VAPID key (an earlier
-  backend under the same hostname) is replaced instead, when you enable
-  notifications. Removing a key deletes its sessions and subscriptions (foreign
-  keys) and denies its pending requests.
+- **One user, many passkeys.** Any registered passkey can log in and sees
+  everything. A passkey's keys are the rows of the `keys` table that share its
+  credential id. Each web session, and each push subscription made from it,
+  belongs to the key that logged in. The page re-sends its existing
+  subscription after each login, so a device that switched passkeys isn't cut
+  off when the old one is removed. A subscription made for another backend's
+  VAPID key (an earlier backend under the same hostname) is replaced instead,
+  when you enable notifications. Removing a passkey deletes its keys' sessions
+  and subscriptions (foreign keys) and denies their pending requests.
 - **Cross-site requests.** State-changing web calls must come from the same
   origin: `Sec-Fetch-Site: same-origin`, or a matching `Origin` header.
 - **Content security policy.** The page has a strict CSP: `script-src 'self'`,
@@ -673,10 +693,11 @@ deletes resolved ones after `--retention` (7 days).
 - **Grants** match the dev box, the scope and the key. They only sign userauth
   or SSHSIG data, never forwarded requests, and never while the page is hidden.
 - **Key material** is wiped after each use: the PRF output, the seed copies, and
-  the PKCS#8 buffer used to import the seed. A grant's key is wiped once its
+  the PKCS#8 buffer used to import the seed. A grant's keys are wiped once its
   last signature is done.
-- **Approvals.** Adding a key without a pairing code, removing one, and
-  approving a dev box's enrollment first ask for a registered passkey.
+- **Approvals.** Adding a passkey without a pairing code, adding a passkey's
+  missing keys, removing a passkey, and approving a dev box's enrollment first
+  ask for a registered passkey.
 
 ## Threat model
 
@@ -725,8 +746,8 @@ deletes resolved ones after `--retention` (7 days).
 - **Other websites** can't use the passkey (it's bound to the backend's domain)
   or the web API (`SameSite=Strict` cookie, same-origin check).
 - **A lost phone** still needs Face ID or the passcode for the passkey. To
-  recover: remove the key from GitHub and from phonekeyd (the page or
-  `keys rm`). That also ends every login it opened, cutting off live updates to
+  recover: remove its keys from GitHub and the passkey from phonekeyd (the page
+  or `keys rm`). That also ends every login it opened, cutting off live updates to
   a page still open on the phone, and stops notifications to those devices.
   Then pair again.
 - **A stolen session cookie** can read pending requests (commands, commit
@@ -754,7 +775,7 @@ Not handled:
   ones work. A stolen session could therefore make the backend send blind POSTs
   to any HTTPS address it can reach. The body is an encrypted notification, and
   the response isn't returned.
-- a list of sessions to revoke one by one; removing a key ends all of its
+- a list of sessions to revoke one by one; removing a passkey ends all of its
   sessions at once
 - an audit log beyond `--retention`
 - a client that half-closes its socket is treated as disconnected (OpenSSH
@@ -866,12 +887,12 @@ nix flake check                # the unit tests in Nix's sandbox, with the packa
   - cancelling with Ctrl-C, and the agent deadline
 - **`TestBrowser`** drives the real page in headless Chromium, with a virtual
   authenticator that supports PRF:
-  - pairing, and the JS key derivation matching Go
+  - pairing, and the JS key types and derivations matching Go
   - enrolling the dev box: the page showing the dev box's code, approving
   - a second enrollment under the same name shown as a replacement, denied
   - approving `ssh-keygen` signatures, and late arrivals not being preselected
   - removing the dev box
-  - removing keys: another key, then the one the page is logged in with
+  - removing passkeys: another one, then the one the page is logged in with
   - *Approve + rest* covering a rebase, and no grant offered for a one-shot
   - Recent
   - reconnecting after a 502
@@ -884,12 +905,12 @@ nix flake check                # the unit tests in Nix's sandbox, with the packa
 
 | Path | Purpose | Keep? |
 | --- | --- | --- |
-| `internal/sim` | a fake approver: a Go client of the page's web API, with its key derived from a fixed secret instead of a passkey's PRF output. To the backend it looks exactly like the page in a browser on any device. | yes, it approves for the git, jj and cancel e2e tests and most server tests |
+| `internal/sim` | a fake approver: a Go client of the page's web API, with its keys derived from a fixed secret instead of a passkey's PRF output. To the backend it looks exactly like the page in a browser on any device. | yes, it approves for the git, jj and cancel e2e tests and most server tests |
 | `cmd/phonekey-sim` | a command-line wrapper around `internal/sim`, for trying the dev box side by hand without a browser. Not in the Nix packages. | can go; the real page now covers manual testing |
 | `tools/genicons` | renders `web/icon-*.png` from the same shapes as `web/icon.svg`; run once | can go; the PNGs stay |
 | `e2e/` | the end-to-end tests | yes |
 
-`phonekey-sim` pairs with a key derived from `--secret` and approves (or asks y/N
+`phonekey-sim` pairs with keys derived from `--secret` and approves (or asks y/N
 with `--ask`):
 
 ```sh
@@ -920,6 +941,10 @@ bin/phonekey-sim watch --ask
   - The list could differ from what's actually signed, e.g. when jj skips
     commits that are already signed.
   - Like all dev box context, it's unverified.
+- **The PRF salt's name.** It's `phonekey/ssh-ed25519/v1` for every key type,
+  because renaming it would change every derived key. A new salt would mean
+  registering every passkey's keys again, and replacing them on GitHub. Marked
+  `TODO` in `internal/keyderive`.
 - **Passkey-native signatures.** `webauthn-sk-ecdsa` signatures straight from the
   passkey, so not even the page holds a key. It works with OpenSSH servers but
   not GitHub.

@@ -26,7 +26,7 @@ type Config struct {
 	Backend *Backend
 	// Keys returns the phone keys to offer. It's called on every List and
 	// Sign, so it can reflect a refreshed key set.
-	Keys func() []ssh.PublicKey
+	Keys func() []Key
 	// Deadline bounds how long a signature request waits for approval. The
 	// ssh-agent protocol has no timeout of its own.
 	Deadline time.Duration
@@ -42,6 +42,23 @@ type Config struct {
 	KnownHosts       []string
 	Hostname         string
 	Logger           *slog.Logger
+}
+
+// Key is a phone key, with the comment it's listed under: the passkey's
+// label, for keys from phonekeyd.
+type Key struct {
+	ssh.PublicKey
+	Comment string
+}
+
+// listComment is the comment List shows for a phone key: "phonekey" and the
+// key's own comment, so all phone keys and those of one passkey are each
+// easy to pick out of `ssh-add -L`.
+func listComment(k Key) string {
+	if k.Comment == "" {
+		return "phonekey"
+	}
+	return "phonekey " + k.Comment
 }
 
 type Agent struct {
@@ -149,7 +166,7 @@ func (c *connAgent) phoneKey(key ssh.PublicKey) bool {
 func (c *connAgent) List() ([]*sshagent.Key, error) {
 	var keys []*sshagent.Key
 	for _, k := range c.a.cfg.Keys() {
-		keys = append(keys, &sshagent.Key{Format: k.Type(), Blob: k.Marshal(), Comment: "phonekey"})
+		keys = append(keys, &sshagent.Key{Format: k.Type(), Blob: k.Marshal(), Comment: listComment(k)})
 	}
 	if up := c.up(upstreamTimeout); up != nil {
 		upKeys, err := up.List()

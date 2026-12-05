@@ -1,5 +1,5 @@
 // Package sim is a stand-in for the approval web app: it talks to phonekeyd's
-// web API exactly like the page does, with a key derived from a fixed "PRF
+// web API exactly like the page does, with keys derived from a fixed "PRF
 // output" instead of a passkey. It's for tests and for exercising the dev box
 // side without a phone.
 package sim
@@ -8,7 +8,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,23 +18,67 @@ import (
 	"net/http"
 	"strings"
 
+	"golang.org/x/crypto/ssh"
+
 	"phonekey/internal/keyderive"
 	"phonekey/internal/protocol"
 )
 
 type Phone struct {
-	URL     string
-	Key     ed25519.PrivateKey
+	URL string
+	// CredentialID stands in for the passkey's credential id.
+	CredentialID string
+	// Keys holds a key of every type in keyderive.Types, in the same order.
+	// Tests may drop some to act as a page from before their type existed.
+	Keys    []ssh.Signer
 	HTTP    *http.Client
 	session string
 }
 
 func New(url string, prf []byte) *Phone {
-	return &Phone{URL: strings.TrimRight(url, "/"), Key: keyderive.Key(prf), HTTP: http.DefaultClient}
+	id := sha256.Sum256(prf)
+	p := &Phone{
+		URL:          strings.TrimRight(url, "/"),
+		CredentialID: base64.RawURLEncoding.EncodeToString(id[:16]),
+		HTTP:         http.DefaultClient,
+	}
+	for _, t := range keyderive.Types {
+		s, err := t.Signer(prf)
+		if err != nil {
+			panic(err)
+		}
+		p.Keys = append(p.Keys, s)
+	}
+	return p
 }
 
+// PublicKey returns the phone's most preferred key.
 func (p *Phone) PublicKey() string {
-	return keyderive.AuthorizedKey(p.Key.Public().(ed25519.PublicKey))
+	return keyderive.AuthorizedKey(p.Keys[0].PublicKey())
+}
+
+// key returns the phone's key with the given authorized_keys line.
+func (p *Phone) key(authorized string) ssh.Signer {
+	for _, s := range p.Keys {
+		if keyderive.AuthorizedKey(s.PublicKey()) == authorized {
+			return s
+		}
+	}
+	return nil
+}
+
+// Sign signs data with the phone's key with the given authorized_keys line,
+// returning the signature as the page sends it.
+func (p *Phone) Sign(authorized string, data []byte) ([]byte, error) {
+	s := p.key(authorized)
+	if s == nil {
+		return nil, fmt.Errorf("no key %s", authorized)
+	}
+	sig, err := s.Sign(rand.Reader, data)
+	if err != nil {
+		return nil, err
+	}
+	return sig.Blob, nil
 }
 
 // Post sends an authenticated web API request.
@@ -95,46 +141,52 @@ func (p *Phone) send(ctx context.Context, method, path string, body any) (*http.
 	return resp, nil
 }
 
-func (p *Phone) signedNonce(ctx context.Context) (string, []byte, error) {
+// Proof signs a fresh nonce with all of the phone's keys.
+func (p *Phone) Proof(ctx context.Context) (*protocol.Proof, error) {
+	return p.ProofVia(ctx, p)
+}
+
+// ProofVia is Proof with the nonce fetched through via's session, for
+// building web API requests by hand in tests.
+func (p *Phone) ProofVia(ctx context.Context, via *Phone) (*protocol.Proof, error) {
 	var n protocol.NonceResponse
-	if err := p.do(ctx, http.MethodPost, "/api/web/nonce", struct{}{}, &n); err != nil {
-		return "", nil, err
+	if err := via.do(ctx, http.MethodPost, "/api/web/nonce", struct{}{}, &n); err != nil {
+		return nil, err
 	}
-	return n.Nonce, ed25519.Sign(p.Key, protocol.AuthMessage(n.Nonce)), nil
+	proof := &protocol.Proof{Nonce: n.Nonce}
+	for _, s := range p.Keys {
+		sig, err := s.Sign(rand.Reader, protocol.AuthMessage(n.Nonce))
+		if err != nil {
+			return nil, err
+		}
+		proof.Keys = append(proof.Keys, protocol.KeyProof{PublicKey: keyderive.AuthorizedKey(s.PublicKey()), Signature: sig.Blob})
+	}
+	return proof, nil
 }
 
 func (p *Phone) Pair(ctx context.Context, code, label string) error {
-	nonce, sig, err := p.signedNonce(ctx)
+	proof, err := p.Proof(ctx)
 	if err != nil {
 		return err
 	}
 	return p.do(ctx, http.MethodPost, "/api/web/pair", protocol.PairRequest{
-		Code: code, Label: label, PublicKey: p.PublicKey(), Nonce: nonce, Signature: sig,
+		Code: code, Label: label, CredentialID: p.CredentialID, Proof: *proof,
 	}, nil)
 }
 
-// SignNonce gets a nonce through via's session and signs it with this
-// phone's key, for building web API requests by hand in tests.
-func (p *Phone) SignNonce(t interface{ Fatal(...any) }, ctx context.Context, via *Phone) (string, []byte) {
-	var n protocol.NonceResponse
-	if err := via.do(ctx, http.MethodPost, "/api/web/nonce", struct{}{}, &n); err != nil {
-		t.Fatal(err)
-	}
-	return n.Nonce, ed25519.Sign(p.Key, protocol.AuthMessage(n.Nonce))
-}
-
-// Approval signs a fresh nonce, approving a change to the registered keys.
-func (p *Phone) Approval(ctx context.Context) (*protocol.Approval, error) {
-	nonce, sig, err := p.signedNonce(ctx)
+// AddKeys registers the phone's keys that aren't registered yet.
+func (p *Phone) AddKeys(ctx context.Context) error {
+	proof, err := p.Proof(ctx)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	return &protocol.Approval{PublicKey: p.PublicKey(), Nonce: nonce, Signature: sig}, nil
+	return p.do(ctx, http.MethodPost, "/api/web/keys", proof, nil)
 }
 
-// RemoveKey removes a registered key, approved with this phone's key.
-func (p *Phone) RemoveKey(ctx context.Context, id int64) error {
-	a, err := p.Approval(ctx)
+// RemovePasskey removes a registered passkey, given the id of one of its
+// keys, approved with this phone's keys.
+func (p *Phone) RemovePasskey(ctx context.Context, id int64) error {
+	a, err := p.Proof(ctx)
 	if err != nil {
 		return err
 	}
@@ -142,13 +194,11 @@ func (p *Phone) RemoveKey(ctx context.Context, id int64) error {
 }
 
 func (p *Phone) Login(ctx context.Context) error {
-	nonce, sig, err := p.signedNonce(ctx)
+	proof, err := p.Proof(ctx)
 	if err != nil {
 		return err
 	}
-	return p.do(ctx, http.MethodPost, "/api/web/login", protocol.LoginRequest{
-		PublicKey: p.PublicKey(), Nonce: nonce, Signature: sig,
-	}, nil)
+	return p.do(ctx, http.MethodPost, "/api/web/login", proof, nil)
 }
 
 func (p *Phone) Pending(ctx context.Context) ([]protocol.WebRequest, error) {
@@ -162,11 +212,15 @@ func (p *Phone) Approve(ctx context.Context, r protocol.WebRequest) error {
 	if bytes.HasPrefix(r.Data, []byte("phonekey-auth")) {
 		return errors.New("refusing to sign a login message")
 	}
-	if r.PublicKey != p.PublicKey() {
-		return fmt.Errorf("request %s is for %s, not this key", r.ID, r.Fingerprint)
+	if p.key(r.PublicKey) == nil {
+		return fmt.Errorf("request %s is for %s, not a key of this phone", r.ID, r.Fingerprint)
+	}
+	sig, err := p.Sign(r.PublicKey, r.Data)
+	if err != nil {
+		return err
 	}
 	return p.do(ctx, http.MethodPost, "/api/web/requests/"+r.ID+"/signature",
-		protocol.SignatureSubmission{Signature: ed25519.Sign(p.Key, r.Data)}, nil)
+		protocol.SignatureSubmission{Signature: sig}, nil)
 }
 
 func (p *Phone) Deny(ctx context.Context, id string) error {
@@ -183,9 +237,9 @@ func (p *Phone) Enrollments(ctx context.Context) ([]protocol.WebEnrollment, erro
 	return out, p.do(ctx, http.MethodGet, "/api/web/enrollments", nil, &out)
 }
 
-// ApproveEnrollment registers a dev box, approved with this phone's key.
+// ApproveEnrollment registers a dev box, approved with this phone's keys.
 func (p *Phone) ApproveEnrollment(ctx context.Context, id string) error {
-	a, err := p.Approval(ctx)
+	a, err := p.Proof(ctx)
 	if err != nil {
 		return err
 	}

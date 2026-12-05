@@ -159,9 +159,9 @@ func CleanLabel(s string) string {
 	return strings.Join(strings.Fields(s), " ")
 }
 
-// AuthMessage is what the page signs with the derived key to log in. The
-// prefix can never begin a userauth payload or an SSHSIG blob, and phonekeyd
-// refuses signing requests that are neither.
+// AuthMessage is what the page signs with the derived keys to log in or to
+// approve a change. The prefix can never begin a userauth payload or an
+// SSHSIG blob, and phonekeyd refuses signing requests that are neither.
 func AuthMessage(nonce string) []byte {
 	return []byte("phonekey-auth-v1\n" + nonce)
 }
@@ -170,37 +170,37 @@ type NonceResponse struct {
 	Nonce string `json:"nonce"`
 }
 
-type LoginRequest struct {
-	PublicKey string `json:"public_key"`
-	Nonce     string `json:"nonce"`
-	Signature []byte `json:"signature"`
+// Proof shows that whoever sends it holds a passkey right now: every key the
+// page derives from the passkey signs AuthMessage(Nonce). A Proof
+//   - logs in, with the passkey's most preferred registered key;
+//   - approves a change to the registered keys or dev boxes, if one of its
+//     keys is registered, so a session cookie alone isn't enough;
+//   - posted to /api/web/keys, adds its keys that aren't registered yet to
+//     the passkey whose keys are.
+type Proof struct {
+	Nonce string     `json:"nonce"`
+	Keys  []KeyProof `json:"keys"`
 }
 
-// Approval proves that a change to the registered keys or dev boxes comes
-// from someone holding a registered passkey right now, not just a session
-// cookie: a registered key's signature over AuthMessage(Nonce).
-type Approval struct {
-	PublicKey string `json:"public_key"`
-	Nonce     string `json:"nonce"`
-	Signature []byte `json:"signature"`
+type KeyProof struct {
+	PublicKey string `json:"public_key"` // authorized_keys format
+	Signature []byte `json:"signature"`  // as in RequestState
 }
 
-// PairRequest registers a key. It needs either a pairing code, or a
-// logged-in session plus an Approval.
+// PairRequest registers a passkey's keys. It needs either a pairing code, or
+// a logged-in session plus an approval from a registered passkey.
 type PairRequest struct {
-	Code         string    `json:"code"`
-	Label        string    `json:"label"`
-	PublicKey    string    `json:"public_key"`
-	CredentialID string    `json:"credential_id,omitempty"` // base64url
-	Nonce        string    `json:"nonce"`
-	Signature    []byte    `json:"signature"`
-	Approval     *Approval `json:"approval,omitempty"`
+	Code         string `json:"code"`
+	Label        string `json:"label"`
+	CredentialID string `json:"credential_id"` // base64url
+	Proof
+	Approval *Proof `json:"approval,omitempty"`
 }
 
-// Approved is the body of web API calls that need an Approval: removing a
-// key, adding a dev box.
+// Approved is the body of web API calls that need an approval: removing a
+// passkey, adding a dev box.
 type Approved struct {
-	Approval *Approval `json:"approval"`
+	Approval *Proof `json:"approval"`
 }
 
 type SignatureSubmission struct {
@@ -218,7 +218,8 @@ type WebKey struct {
 	CredentialID string `json:"credential_id,omitempty"`
 	CreatedAt    int64  `json:"created_at"`
 	// Logins and Notified count the live web sessions opened with this key
-	// and the push subscriptions made from them. Removing the key ends both.
+	// and the push subscriptions made from them. Removing its passkey ends
+	// both.
 	Logins   int `json:"logins"`
 	Notified int `json:"notified"`
 	// Current marks the key the requesting session logged in with.
@@ -229,7 +230,6 @@ type WebKey struct {
 type WebConfig struct {
 	RPName          string   `json:"rp_name"`
 	Salt            string   `json:"salt"`
-	HKDFInfo        string   `json:"hkdf_info"`
 	VAPIDPublicKey  string   `json:"vapid_public_key"`
 	MaxGrantSeconds int      `json:"max_grant_seconds"`
 	LoggedIn        bool     `json:"logged_in"`

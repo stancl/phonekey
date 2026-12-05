@@ -2,7 +2,6 @@ package server_test
 
 import (
 	"context"
-	"crypto/ed25519"
 	"crypto/sha512"
 	"encoding/base64"
 	"encoding/json"
@@ -113,7 +112,8 @@ func TestApproveFlow(t *testing.T) {
 	}
 	select {
 	case st := <-done:
-		if st.Status != protocol.StatusSigned || !ed25519.Verify(e.phone.Key.Public().(ed25519.PublicKey), data, st.Signature) {
+		pk, _, _, _, _ := ssh.ParseAuthorizedKey([]byte(e.phone.PublicKey()))
+		if st.Status != protocol.StatusSigned || pk.Verify(data, &ssh.Signature{Format: pk.Type(), Blob: st.Signature}) != nil {
 			t.Fatalf("bad result %+v", st)
 		}
 	case <-time.After(5 * time.Second):
@@ -212,19 +212,24 @@ func TestWebAuth(t *testing.T) {
 		t.Fatal(err)
 	}
 	newKey := sim.New(e.url, []byte("added while logged in, approved."))
-	nonce, sig := newKey.SignNonce(t, ctx, other)
-	if err := other.Post(ctx, "/api/web/pair", protocol.PairRequest{
-		Label: "unapproved", PublicKey: newKey.PublicKey(), Nonce: nonce, Signature: sig,
-	}, nil); err == nil || !strings.Contains(err.Error(), "403") {
-		t.Fatalf("pairing without approval: %v", err)
-	}
-	approval, err := other.Approval(ctx)
+	proof, err := newKey.ProofVia(ctx, other)
 	if err != nil {
 		t.Fatal(err)
 	}
-	nonce, sig = newKey.SignNonce(t, ctx, other)
 	if err := other.Post(ctx, "/api/web/pair", protocol.PairRequest{
-		Label: "approved\x1b]0;pwned\x07 key", PublicKey: newKey.PublicKey(), Nonce: nonce, Signature: sig, Approval: approval,
+		Label: "unapproved", CredentialID: newKey.CredentialID, Proof: *proof,
+	}, nil); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("pairing without approval: %v", err)
+	}
+	approval, err := other.Proof(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if proof, err = newKey.ProofVia(ctx, other); err != nil {
+		t.Fatal(err)
+	}
+	if err := other.Post(ctx, "/api/web/pair", protocol.PairRequest{
+		Label: "approved\x1b]0;pwned\x07 key", CredentialID: newKey.CredentialID, Proof: *proof, Approval: approval,
 	}, nil); err != nil {
 		t.Fatalf("pairing with approval: %v", err)
 	}
@@ -466,7 +471,7 @@ func TestRemoveKey(t *testing.T) {
 	if err := e.phone.Delete(ctx, fmt.Sprintf("/api/web/keys/%d", target.ID)); err == nil {
 		t.Fatal("removed a key without a passkey approval")
 	}
-	if err := e.phone.RemoveKey(ctx, target.ID); err != nil {
+	if err := e.phone.RemovePasskey(ctx, target.ID); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -496,7 +501,7 @@ func TestRemoveKey(t *testing.T) {
 
 	// The last key stays.
 	cfg, _ = e.phone.Config(ctx)
-	if err := e.phone.RemoveKey(ctx, cfg.Keys[0].ID); err == nil || !strings.Contains(err.Error(), "409") {
+	if err := e.phone.RemovePasskey(ctx, cfg.Keys[0].ID); err == nil || !strings.Contains(err.Error(), "409") {
 		t.Fatalf("removing the last key: %v", err)
 	}
 }
@@ -722,5 +727,29 @@ func TestRemoveDevbox(t *testing.T) {
 	}
 	if err := e.phone.Delete(ctx, fmt.Sprintf("/api/web/devboxes/%d", boxes[0].ID)); err == nil || !strings.Contains(err.Error(), "404") {
 		t.Fatalf("removing it twice: %v", err)
+	}
+}
+
+func TestAddKeys(t *testing.T) {
+	e := setup(t, server.Config{})
+	ctx := context.Background()
+	if err := e.phone.Login(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Keys no registered key vouches for aren't added.
+	stranger := sim.New(e.url, []byte("a passkey that was never paired.."))
+	proof, err := stranger.ProofVia(ctx, e.phone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.phone.Post(ctx, "/api/web/keys", proof, nil); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("adding unvouched keys: %v", err)
+	}
+	// A passkey whose keys are all registered adds nothing.
+	if err := e.phone.AddKeys(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if keys, _ := e.store.Keys(ctx); len(keys) != len(e.phone.Keys) {
+		t.Fatalf("keys: %+v", keys)
 	}
 }

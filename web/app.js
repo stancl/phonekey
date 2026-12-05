@@ -1,9 +1,11 @@
 // phonekey approval app. The page asks the passkey for a PRF output, derives
-// an ed25519 key from it, signs what the user approves, and forgets the key
-// (unless a grant keeps it for a few seconds).
+// SSH keys from it (one of each type in keys.js), signs what the user
+// approves, and forgets the keys (unless a grant keeps them for a few
+// seconds).
 
-import { authorizedKey, b64url, enc, fingerprint, fromB64, fromB64url, sshsigSign, text } from "./sshsig.js";
-import { chooseImpl, deriveSeed, onWebCryptoFallback, selfTest } from "./ed25519.js";
+import { b64url, enc, fromB64, fromB64url, sshsigSign, text } from "./sshsig.js";
+import { onWebCryptoFallback, selfTest, useImpl } from "./ed25519.js";
+import { KEY_TYPES, deriveKeys } from "./keys.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -144,39 +146,32 @@ async function createPRF(label) {
   return getPRF([credentialId]);
 }
 
-async function keyFromPRF(prf) {
-  const seed = await deriveSeed(prf, state.config.hkdf_info);
-  const key = await state.impl.fromSeed(seed);
-  seed.fill(0);
-  prf.fill(0);
-  key.authorized = authorizedKey(key.pub);
-  key.fingerprint = await fingerprint(key.pub);
-  return key;
+// unlock asks a registered passkey (or one of those in allow) for its PRF
+// output and derives its keys.
+async function unlock(allow = passkeys().map((p) => p.credentialId).filter(Boolean)) {
+  const { prf } = await getPRF(allow);
+  return deriveKeys(prf);
 }
 
-async function unlock() {
-  const allow = (state.config.keys || []).map((k) => k.credential_id).filter(Boolean);
-  const { prf, credentialId } = await getPRF(allow);
-  const key = await keyFromPRF(prf);
-  key.credentialId = credentialId;
-  return key;
-}
-
-// approval signs a fresh nonce with a registered passkey (one Face ID), which
-// the server requires for adding and removing keys.
-async function approval() {
-  const key = await unlock();
-  try {
-    return { public_key: key.authorized, ...(await signedNonce(key)) };
-  } finally {
-    key.wipe();
-  }
-}
-
-async function signedNonce(key) {
+// proof signs a fresh nonce with all of a keyring's keys. The server logs in
+// with it, takes it as approval, or registers keys from it.
+async function proof(keyring) {
   const { nonce } = await api("POST", "/api/web/nonce", {});
-  const sig = await key.sign(enc.encode("phonekey-auth-v1\n" + nonce));
-  return { nonce, signature: btoaBytes(sig) };
+  const message = enc.encode("phonekey-auth-v1\n" + nonce);
+  const keys = [];
+  for (const k of keyring.keys) keys.push({ public_key: k.authorized, signature: btoaBytes(await k.sign(message)) });
+  return { nonce, keys };
+}
+
+// approval proves, with one Face ID, that a registered passkey is at hand,
+// which the server requires for changing the passkeys or dev boxes.
+async function approval() {
+  const keyring = await unlock();
+  try {
+    return await proof(keyring);
+  } finally {
+    keyring.wipe();
+  }
 }
 
 function btoaBytes(bytes) {
@@ -194,66 +189,71 @@ async function pair(create) {
   // Without a code, a passkey that's already registered approves the new one.
   const approved = code ? null : await approval();
   const { prf, credentialId } = create ? await createPRF(label) : await getPRF();
-  const key = await keyFromPRF(prf);
+  const keyring = await deriveKeys(prf);
   try {
-    await api("POST", "/api/web/pair", {
-      code,
-      label,
-      public_key: key.authorized,
-      credential_id: credentialId,
-      approval: approved,
-      ...(await signedNonce(key)),
-    });
+    await api("POST", "/api/web/pair", { code, label, credential_id: credentialId, approval: approved, ...(await proof(keyring)) });
   } finally {
-    key.wipe();
+    keyring.wipe();
   }
-  $("paired-key-text").textContent = key.authorized + " " + label.replace(/\s+/g, "_");
   await loadConfig();
   render();
+  const paired = passkeys().find((p) => p.credentialId === credentialId);
+  $("paired-keys").replaceChildren(...(paired ? keyLines(paired) : []));
   show("pair", false);
   show("paired-key", true);
 }
 
 async function login() {
-  const key = await unlock();
+  const keyring = await unlock();
   try {
-    await api("POST", "/api/web/login", { public_key: key.authorized, ...(await signedNonce(key)) });
+    await api("POST", "/api/web/login", await proof(keyring));
   } finally {
-    key.wipe();
+    keyring.wipe();
   }
   await loadConfig();
   render();
 }
 
-function signable(req, key) {
-  if (req.public_key !== key.authorized) {
-    return `This request is for ${req.fingerprint}, but the passkey you used derives ${key.fingerprint}.`;
+// addKeys registers the keys of a passkey's missing types, approved by its
+// registered ones in the same Face ID.
+async function addKeys(p) {
+  const keyring = await unlock([p.credentialId]);
+  try {
+    await api("POST", "/api/web/keys", await proof(keyring));
+  } finally {
+    keyring.wipe();
   }
+  await loadConfig();
+  render();
+}
+
+function signable(req, keyring) {
+  if (!keyring.find(req.public_key)) return `This request is for ${req.fingerprint}, which the passkey you used doesn't derive.`;
   const data = fromB64(req.data);
   if (text(data.slice(0, 13)) === "phonekey-auth") return "Refusing to sign a login message.";
   if (req.details.kind !== "userauth" && req.details.kind !== "sshsig") return "Refusing to sign unrecognized data.";
   return null;
 }
 
-async function signRequest(req, key, grant = false) {
-  const problem = signable(req, key);
+async function signRequest(req, keyring, grant = false) {
+  const problem = signable(req, keyring);
   if (problem) throw new Error(problem);
-  const sig = await key.sign(fromB64(req.data));
+  const sig = await keyring.find(req.public_key).sign(fromB64(req.data));
   await api("POST", `/api/web/requests/${req.id}/signature`, { signature: btoaBytes(sig), grant });
 }
 
-// approve signs the selected requests. With withGrant it then keeps the key
+// approve signs the selected requests. With withGrant it then keeps the keys
 // for the rest of the commands they came from.
 async function approve(withGrant) {
   const reqs = state.pending.filter((r) => state.selected.has(r.id));
   if (!reqs.length) return;
-  const key = await unlock();
+  const keyring = await unlock();
   let granted = false;
   const errors = [];
   try {
     for (const r of reqs) {
       try {
-        await signRequest(r, key);
+        await signRequest(r, keyring);
         state.selected.delete(r.id);
       } catch (e) {
         errors.push(`${r.summary}: ${e.message}`);
@@ -262,11 +262,11 @@ async function approve(withGrant) {
     // No grant if the user has already switched away: nobody would see it.
     const covered = reqs.filter(grantable);
     if (withGrant && covered.length && !errors.length && !document.hidden) {
-      startGrant(key, covered, grantSeconds(), reqs.map((r) => r.id));
+      startGrant(keyring, covered, grantSeconds(), reqs.map((r) => r.id));
       granted = true;
     }
   } finally {
-    if (!granted) key.wipe();
+    if (!granted) keyring.wipe();
   }
   if (errors.length) throw new Error(errors.join("\n"));
 }
@@ -287,7 +287,7 @@ async function deny() {
   }
 }
 
-// Grants: after "Approve + rest of <command>", keep the key in memory briefly
+// Grants: after "Approve + rest of <command>", keep the keys in memory briefly
 // and sign further requests from the same command (the same process tree on
 // the dev box) as they arrive. Ends on timeout, when the page is hidden, or
 // when the user taps End.
@@ -326,10 +326,10 @@ function grantScope(r) {
 
 // done lists requests already signed, which the pending list may still show
 // until the next event arrives.
-function startGrant(key, reqs, seconds, done) {
+function startGrant(keyring, reqs, seconds, done) {
   endGrant();
   const g = {
-    key,
+    keyring,
     inflight: 0,
     scopes: new Set(reqs.map(grantScope)),
     labels: [...new Set(reqs.map(commandLabel))],
@@ -343,14 +343,14 @@ function startGrant(key, reqs, seconds, done) {
   runGrant();
 }
 
-// endGrant stops the grant; the key is wiped as soon as no signature that
-// was already under way still needs it.
+// endGrant stops the grant; the keys are wiped as soon as no signature that
+// was already under way still needs them.
 function endGrant() {
   const g = state.grant;
   if (!g) return;
   clearInterval(g.timer);
   g.ended = true;
-  if (!g.inflight) g.key.wipe();
+  if (!g.inflight) g.keyring.wipe();
   state.grant = null;
   renderGrant();
 }
@@ -361,18 +361,18 @@ async function runGrant() {
   for (const r of state.pending) {
     if (document.hidden) return endGrant();
     if (state.grant !== g || Date.now() >= g.until) return;
-    if (r.context.forwarded || !g.scopes.has(grantScope(r)) || g.busy.has(r.id) || signable(r, g.key)) continue;
+    if (r.context.forwarded || !g.scopes.has(grantScope(r)) || g.busy.has(r.id) || signable(r, g.keyring)) continue;
     g.busy.add(r.id);
     g.inflight++;
     try {
-      await signRequest(r, g.key, true);
+      await signRequest(r, g.keyring, true);
       g.signed.push(r.summary);
       renderGrant();
     } catch (e) {
       setError(e);
     } finally {
       g.inflight--;
-      if (g.ended && !g.inflight) g.key.wipe();
+      if (g.ended && !g.inflight) g.keyring.wipe();
     }
   }
 }
@@ -515,7 +515,7 @@ function kv(pairs) {
 
 function keyLabel(fp) {
   const k = (state.config.keys || []).find((k) => k.fingerprint === fp);
-  return k ? `${k.label} (${fp})` : fp;
+  return k ? `${k.label} (${keyType(k)} ${fp})` : fp;
 }
 
 function renderDetails(r) {
@@ -669,48 +669,87 @@ function tickCountdowns() {
   }
 }
 
+function keyType(k) {
+  return k.public_key.split(" ")[0];
+}
+
+// passkeys groups the registered keys by the passkey they're derived from,
+// each passkey's keys in KEY_TYPES order.
+function passkeys() {
+  const groups = new Map();
+  for (const k of state.config.keys || []) {
+    const id = k.credential_id || `key ${k.id}`;
+    if (!groups.has(id)) groups.set(id, { credentialId: k.credential_id, label: k.label, keys: [] });
+    groups.get(id).keys.push(k);
+  }
+  const rank = (k) => KEY_TYPES.findIndex((t) => t.name === keyType(k));
+  return [...groups.values()].map((p) => {
+    p.keys.sort((a, b) => rank(a) - rank(b));
+    p.current = p.keys.some((k) => k.current);
+    p.logins = p.keys.reduce((n, k) => n + k.logins, 0);
+    p.notified = p.keys.reduce((n, k) => n + k.notified, 0);
+    p.missing = KEY_TYPES.map((t) => t.name).filter((name) => !p.keys.some((k) => keyType(k) === name));
+    return p;
+  });
+}
+
+// keyLines lists a passkey's keys, each with a button that copies the line
+// phonekey-agent lists it with.
+function keyLines(p) {
+  return p.keys.map((k) => {
+    const line = `${k.public_key} phonekey ${k.label.replace(/\s+/g, "_")}`;
+    return h(
+      "li",
+      { class: "key-row" },
+      h("div", {}, h("code", {}, keyType(k)), h("div", { class: "card-meta" }, k.fingerprint)),
+      h("button", { class: "secondary small", onclick: () => navigator.clipboard.writeText(line).catch(setError) }, "Copy"),
+    );
+  });
+}
+
 function renderKeys() {
-  const keys = state.config.keys || [];
+  const all = passkeys();
   $("keys").replaceChildren(
-    ...keys.map((k) => {
+    ...all.map((p) => {
       const usage = [
-        k.current ? "logged in on this device" : null,
-        `${k.logins} login${k.logins === 1 ? "" : "s"}`,
-        `${k.notified} with notifications`,
+        p.current ? "logged in on this device" : null,
+        `${p.logins} login${p.logins === 1 ? "" : "s"}`,
+        `${p.notified} with notifications`,
       ];
       return h(
         "li",
-        { class: "key-row" },
+        {},
         h(
           "div",
-          {},
-          h("strong", {}, k.label),
-          " ",
-          h("code", {}, k.fingerprint),
-          h("div", { class: "card-meta" }, usage.filter(Boolean).join(" · ")),
+          { class: "key-row" },
+          h("div", {}, h("strong", {}, p.label), h("div", { class: "card-meta" }, usage.filter(Boolean).join(" · "))),
+          all.length > 1 && h("button", { class: "danger small", onclick: () => removePasskey(p).catch(setError) }, "Remove"),
         ),
-        keys.length > 1 && h("button", { class: "danger small", onclick: () => removeKey(k).catch(setError) }, "Remove"),
+        h("ul", { class: "plain keys" }, keyLines(p)),
+        p.missing.length > 0 &&
+          h("button", { class: "secondary small", onclick: () => addKeys(p).catch(setError) }, `Add ${p.missing.join(", ")}`),
       );
     }),
   );
 }
 
-// removeKey revokes a key after spelling out what that ends: every login
-// opened with it (and those devices' notifications) and its pending requests.
-async function removeKey(k) {
-  const lines = [`Remove "${k.label}" (${k.fingerprint})?`, ""];
+// removePasskey revokes a passkey's keys after spelling out what that ends:
+// every login opened with them (and those devices' notifications) and their
+// pending requests.
+async function removePasskey(p) {
+  const lines = [`Remove "${p.label}" and its ${p.keys.length === 1 ? "key" : `${p.keys.length} keys`}?`, ""];
   lines.push("It can no longer log in here, and its pending requests are denied.");
-  if (k.logins) {
+  if (p.logins) {
     lines.push(
-      `${k.logins} device${k.logins === 1 ? "" : "s"} logged in with it will be logged out` +
-        (k.notified ? ` and stop getting notifications (${k.notified}).` : "."),
+      `${p.logins} device${p.logins === 1 ? "" : "s"} logged in with it will be logged out` +
+        (p.notified ? ` and stop getting notifications (${p.notified}).` : "."),
     );
   }
-  if (k.current) lines.push("That includes this device: log in with another passkey afterwards.");
-  lines.push("", "The passkey itself stays in your password manager, and the key on GitHub if you added it there.");
+  if (p.current) lines.push("That includes this device: log in with another passkey afterwards.");
+  lines.push("", "The passkey itself stays in your password manager, and its keys on GitHub if you added them there.");
   lines.push("", "You'll confirm with a passkey.");
   if (!confirm(lines.join("\n"))) return;
-  await api("DELETE", `/api/web/keys/${k.id}`, { approval: await approval() });
+  await api("DELETE", `/api/web/keys/${p.keys[0].id}`, { approval: await approval() });
   await loadConfig();
   if (!state.config.logged_in) {
     state.events?.close();
@@ -790,7 +829,7 @@ async function renderHistory() {
 function render() {
   const c = state.config;
   const loggedIn = c.logged_in;
-  const current = (c.keys || []).find((k) => k.current);
+  const current = passkeys().find((p) => p.current);
   $("status").textContent = loggedIn ? `logged in with ${current?.label ?? "a passkey"}` : "not logged in";
   show("pair", !loggedIn);
   show("requests", loggedIn);
@@ -819,11 +858,12 @@ async function renderEnv() {
       ["Origin", location.origin],
       ["RP ID", rpId()],
       ["PRF salt", state.config.salt],
+      ["Key types", KEY_TYPES.map((t) => t.name).join(", ")],
       ["Home-screen app", standalone ? "yes" : "no"],
       ["PRF capability", caps["extension:prf"] === undefined ? "not reported" : String(caps["extension:prf"])],
       ["WebCrypto Ed25519", fmt(wc)],
       ["noble-ed25519", fmt(nb)],
-      ["In use", state.impl.name],
+      ["Ed25519 in use", state.impl.name],
       ["User agent", navigator.userAgent],
     ].flatMap(([k, v]) => [h("dt", {}, k), h("dd", {}, v)]),
   );
@@ -831,34 +871,37 @@ async function renderEnv() {
 
 async function diagDerive() {
   const { prf } = await getPRF();
-  const key = await keyFromPRF(prf);
-  key.wipe();
+  const keyring = await deriveKeys(prf);
+  keyring.wipe();
   const out = $("diag-out");
-  out.textContent = `${key.authorized}\n${key.fingerprint}\nimplementation: ${key.impl}`;
+  out.textContent = keyring.keys.map((k) => `${k.authorized}\n${k.fingerprint}`).join("\n\n");
   out.hidden = false;
 }
 
+// diagSign signs a test message with each key and prints a script that
+// checks the signatures with OpenSSH.
 async function diagSign() {
   const { prf } = await getPRF();
-  const key = await keyFromPRF(prf);
+  const keyring = await deriveKeys(prf);
   const message = `phonekey test ${new Date().toISOString()}`;
-  let armored;
+  const lines = ["# Verify on any machine with OpenSSH:", "cat > allowed_signers <<'EOF'"];
+  lines.push(...keyring.keys.map((k) => `phonekey ${k.authorized}`), "EOF");
   try {
-    armored = await sshsigSign(key.sign, key.pub, enc.encode(message), "phonekey-test");
+    for (const k of keyring.keys) {
+      const armored = await sshsigSign(k, enc.encode(message), "phonekey-test");
+      lines.push(
+        `cat > ${k.type}.sig <<'EOF'`,
+        armored.trimEnd(),
+        "EOF",
+        `printf '%s' '${message}' | ssh-keygen -Y verify -f allowed_signers -I phonekey -n phonekey-test -s ${k.type}.sig`,
+      );
+    }
   } finally {
-    key.wipe();
+    keyring.wipe();
   }
+  lines.push("", `# Ed25519 implementation: ${keyring.keys.find((k) => k.type === "ssh-ed25519").impl}`);
   const out = $("diag-out");
-  out.textContent = [
-    "# Verify on any machine with OpenSSH:",
-    `echo 'phonekey ${key.authorized}' > allowed_signers`,
-    "cat > msg.sig <<'EOF'",
-    armored.trimEnd(),
-    "EOF",
-    `printf '%s' '${message}' | ssh-keygen -Y verify -f allowed_signers -I phonekey -n phonekey-test -s msg.sig`,
-    "",
-    `# implementation: ${key.impl}`,
-  ].join("\n");
+  out.textContent = lines.join("\n");
   out.hidden = false;
 }
 
@@ -889,7 +932,7 @@ async function main() {
     navigator.serviceWorker.register("/sw.js").catch((e) => console.warn("service worker", e));
   }
   onWebCryptoFallback(() => setError("WebCrypto produced an invalid Ed25519 signature; fell back to noble-ed25519 for it."));
-  state.impl = await chooseImpl(pref("impl", "auto"));
+  state.impl = await useImpl(pref("impl", "auto"));
   $("impl-pref").value = pref("impl", "auto");
   await loadConfig();
   render();
@@ -917,14 +960,13 @@ async function main() {
     await loadConfig();
     render();
   });
-  action("paired-key-copy", () => navigator.clipboard.writeText($("paired-key-text").textContent));
   action("paired-key-done", async () => show("paired-key", false));
   action("diag-derive", diagDerive);
   action("diag-sign", diagSign);
   $("grant-seconds").addEventListener("change", (e) => setPref("grant", e.target.value));
   $("impl-pref").addEventListener("change", async (e) => {
     setPref("impl", e.target.value);
-    state.impl = await chooseImpl(e.target.value);
+    state.impl = await useImpl(e.target.value);
     renderEnv();
   });
   $("history-details").addEventListener("toggle", (e) => e.target.open && renderHistory().catch(setError));

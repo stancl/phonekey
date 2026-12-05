@@ -157,7 +157,7 @@ func newHarness(t *testing.T, deadline time.Duration) *harness {
 	t.Cleanup(func() { ln.Close() })
 	a := agent.New(agent.Config{
 		Backend:            &agent.Backend{URL: ts.URL, Token: h.token},
-		Keys:               func() []ssh.PublicKey { return []ssh.PublicKey{pk} },
+		Keys:               func() []agent.Key { return []agent.Key{{PublicKey: pk}} },
 		Deadline:           deadline,
 		RequireSessionBind: true,
 		RequireKnownHost:   true,

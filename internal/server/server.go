@@ -176,7 +176,8 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/web/events", s.session(s.eventStream))
 	m.HandleFunc("POST /api/web/requests/{id}/signature", s.sameOrigin(s.session(s.submitSignature)))
 	m.HandleFunc("POST /api/web/requests/{id}/deny", s.sameOrigin(s.session(s.denyRequest)))
-	m.HandleFunc("DELETE /api/web/keys/{id}", s.sameOrigin(s.session(s.removeKey)))
+	m.HandleFunc("POST /api/web/keys", s.sameOrigin(s.session(s.addKeys)))
+	m.HandleFunc("DELETE /api/web/keys/{id}", s.sameOrigin(s.session(s.removePasskey)))
 	m.HandleFunc("GET /api/web/devboxes", s.session(s.listDevboxes))
 	m.HandleFunc("DELETE /api/web/devboxes/{id}", s.sameOrigin(s.session(s.removeDevbox)))
 	m.HandleFunc("GET /api/web/enrollments", s.session(s.listEnrollments))
@@ -270,15 +271,21 @@ func decode(r *http.Request, v any) error {
 	return nil
 }
 
+// parseKey parses a public key of one of the types the page derives.
 func parseKey(authorized string) (ssh.PublicKey, error) {
 	k, _, _, _, err := ssh.ParseAuthorizedKey([]byte(authorized))
 	if err != nil {
 		return nil, errorf(http.StatusBadRequest, "bad public key: %v", err)
 	}
-	if k.Type() != ssh.KeyAlgoED25519 {
-		return nil, errorf(http.StatusBadRequest, "only ssh-ed25519 keys are supported")
+	if _, ok := keyderive.Lookup(k.Type()); !ok {
+		return nil, errorf(http.StatusBadRequest, "unsupported key type %s", k.Type())
 	}
 	return k, nil
+}
+
+// preference ranks a key type by its place in keyderive.Types.
+func preference(keyType string) int {
+	return slices.IndexFunc(keyderive.Types, func(t keyderive.Type) bool { return t.Name == keyType })
 }
 
 // verify checks a signature the page made with k. The page sends the blob of
@@ -650,7 +657,6 @@ func (s *Server) webConfig(w http.ResponseWriter, r *http.Request) {
 	c := protocol.WebConfig{
 		RPName:          s.cfg.RPName,
 		Salt:            s.cfg.Salt,
-		HKDFInfo:        keyderive.HKDFInfo,
 		VAPIDPublicKey:  s.vapid,
 		MaxGrantSeconds: int(s.cfg.MaxGrant.Seconds()),
 	}
@@ -678,67 +684,98 @@ func (s *Server) nonce(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, protocol.NonceResponse{Nonce: n})
 }
 
-// checkAuth verifies a nonce signature and returns the normalized key.
-func (s *Server) checkAuth(r *http.Request, publicKey, nonce string, sig []byte) (ssh.PublicKey, error) {
-	k, err := parseKey(publicKey)
-	if err != nil {
-		return nil, err
+// checkProof verifies a proof's signatures and uses up its nonce. It returns
+// the proof's keys, at most one of each type, most preferred type first.
+func (s *Server) checkProof(r *http.Request, p *protocol.Proof) ([]ssh.PublicKey, error) {
+	if p == nil || len(p.Keys) == 0 {
+		return nil, errorf(http.StatusBadRequest, "no keys signed the nonce")
 	}
-	if !verify(k, protocol.AuthMessage(nonce), sig) {
-		return nil, errorf(http.StatusUnauthorized, "signature does not verify")
+	var keys []ssh.PublicKey
+	for _, kp := range p.Keys {
+		k, err := parseKey(kp.PublicKey)
+		if err != nil {
+			return nil, err
+		}
+		if slices.ContainsFunc(keys, func(o ssh.PublicKey) bool { return o.Type() == k.Type() }) {
+			return nil, errorf(http.StatusBadRequest, "more than one %s key", k.Type())
+		}
+		if !verify(k, protocol.AuthMessage(p.Nonce), kp.Signature) {
+			return nil, errorf(http.StatusUnauthorized, "signature by %s does not verify", ssh.FingerprintSHA256(k))
+		}
+		keys = append(keys, k)
 	}
-	ok, err := s.store.ConsumeNonce(r.Context(), nonce)
+	ok, err := s.store.ConsumeNonce(r.Context(), p.Nonce)
 	if err != nil {
 		return nil, err
 	}
 	if !ok {
 		return nil, errorf(http.StatusUnauthorized, "nonce expired or already used")
 	}
-	return k, nil
+	slices.SortStableFunc(keys, func(a, b ssh.PublicKey) int { return preference(a.Type()) - preference(b.Type()) })
+	return keys, nil
 }
 
-// checkApproval requires a fresh signature from a registered key, so a
-// session cookie alone can't change which keys are registered.
-func (s *Server) checkApproval(r *http.Request, a *protocol.Approval) error {
+// registered returns the registered keys among keys, in the same order.
+func (s *Server) registered(ctx context.Context, keys []ssh.PublicKey) ([]store.Key, error) {
+	var out []store.Key
+	for _, k := range keys {
+		row, err := s.store.KeyByPublicKey(ctx, normalizeKey(k))
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		} else if err != nil {
+			return nil, err
+		}
+		out = append(out, *row)
+	}
+	return out, nil
+}
+
+// checkApproval requires a fresh proof from a registered passkey, so a
+// session cookie alone can't change which keys or dev boxes are registered.
+// It returns the passkey's registered keys among the proof's.
+func (s *Server) checkApproval(r *http.Request, a *protocol.Proof) ([]store.Key, error) {
 	if a == nil {
-		return errorf(http.StatusForbidden, "this needs approval with a registered passkey")
+		return nil, errorf(http.StatusForbidden, "this needs approval with a registered passkey")
 	}
-	k, err := s.checkAuth(r, a.PublicKey, a.Nonce, a.Signature)
+	keys, err := s.checkProof(r, a)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if _, err := s.store.KeyByPublicKey(r.Context(), normalizeKey(k)); errors.Is(err, store.ErrNotFound) {
-		return errorf(http.StatusForbidden, "the approving key isn't registered")
-	} else if err != nil {
-		return err
+	rows, err := s.registered(r.Context(), keys)
+	if err != nil {
+		return nil, err
 	}
-	return nil
+	if len(rows) == 0 {
+		return nil, errorf(http.StatusForbidden, "the approving passkey isn't registered")
+	}
+	return rows, nil
 }
 
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
-	var req protocol.LoginRequest
+	var req protocol.Proof
 	if err := decode(r, &req); err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	k, err := s.checkAuth(r, req.PublicKey, req.Nonce, req.Signature)
+	keys, err := s.checkProof(r, &req)
 	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	key, err := s.store.KeyByPublicKey(r.Context(), normalizeKey(k))
-	if errors.Is(err, store.ErrNotFound) {
-		s.fail(w, r, errorf(http.StatusUnauthorized, "key %s is not registered; pair it first", ssh.FingerprintSHA256(k)))
-		return
-	} else if err != nil {
+	rows, err := s.registered(r.Context(), keys)
+	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	if err := s.setSession(w, r, key.ID); err != nil {
+	if len(rows) == 0 {
+		s.fail(w, r, errorf(http.StatusUnauthorized, "this passkey's keys aren't registered; pair it first"))
+		return
+	}
+	if err := s.setSession(w, r, rows[0].ID); err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, key)
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) pair(w http.ResponseWriter, r *http.Request) {
@@ -747,7 +784,11 @@ func (s *Server) pair(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	k, err := s.checkAuth(r, req.PublicKey, req.Nonce, req.Signature)
+	if req.CredentialID == "" {
+		s.fail(w, r, errorf(http.StatusBadRequest, "missing credential id"))
+		return
+	}
+	keys, err := s.checkProof(r, &req.Proof)
 	if err != nil {
 		s.fail(w, r, err)
 		return
@@ -755,7 +796,7 @@ func (s *Server) pair(w http.ResponseWriter, r *http.Request) {
 	// A one-time code from `phonekeyd pair-code`, or a logged-in session
 	// approved with a registered passkey (e.g. adding a second provider).
 	if _, loggedIn := s.sessionKeyID(r); loggedIn && req.Code == "" {
-		if err := s.checkApproval(r, req.Approval); err != nil {
+		if _, err := s.checkApproval(r, req.Approval); err != nil {
 			s.fail(w, r, err)
 			return
 		}
@@ -774,39 +815,93 @@ func (s *Server) pair(w http.ResponseWriter, r *http.Request) {
 	if label == "" {
 		label = "passkey"
 	}
-	id, err := s.store.AddKey(r.Context(), normalizeKey(k), ssh.FingerprintSHA256(k), label, req.CredentialID)
+	var ids []int64
+	for _, k := range keys {
+		id, err := s.store.AddKey(r.Context(), normalizeKey(k), ssh.FingerprintSHA256(k), label, req.CredentialID)
+		if err != nil {
+			s.fail(w, r, err)
+			return
+		}
+		s.log.Info("key paired", "fingerprint", ssh.FingerprintSHA256(k), "type", k.Type(), "label", label)
+		ids = append(ids, id)
+	}
+	if err := s.setSession(w, r, ids[0]); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// addKeys registers a passkey's keys that aren't registered yet, such as
+// those of a key type added after it was paired. The proof's registered keys,
+// all of that passkey, approve it.
+func (s *Server) addKeys(w http.ResponseWriter, r *http.Request) {
+	var req protocol.Proof
+	if err := decode(r, &req); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	keys, err := s.checkProof(r, &req)
 	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	s.log.Info("key paired", "fingerprint", ssh.FingerprintSHA256(k), "label", label)
-	if err := s.setSession(w, r, id); err != nil {
-		s.fail(w, r, err)
+	var owner *store.Key
+	var added []ssh.PublicKey
+	for _, k := range keys {
+		row, err := s.store.KeyByPublicKey(r.Context(), normalizeKey(k))
+		if errors.Is(err, store.ErrNotFound) {
+			added = append(added, k)
+			continue
+		} else if err != nil {
+			s.fail(w, r, err)
+			return
+		}
+		if owner != nil && !samePasskey(owner, row) {
+			s.fail(w, r, errorf(http.StatusBadRequest, "these keys belong to more than one passkey"))
+			return
+		}
+		owner = row
+	}
+	if owner == nil {
+		s.fail(w, r, errorf(http.StatusForbidden, "none of these keys is registered"))
 		return
 	}
-	key, _ := s.store.KeyByPublicKey(r.Context(), normalizeKey(k))
-	writeJSON(w, http.StatusOK, key)
+	for _, k := range added {
+		if _, err := s.store.AddKey(r.Context(), normalizeKey(k), ssh.FingerprintSHA256(k), owner.Label, owner.CredentialID); err != nil {
+			s.fail(w, r, err)
+			return
+		}
+		s.log.Info("key added", "fingerprint", ssh.FingerprintSHA256(k), "type", k.Type(), "label", owner.Label)
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *Server) removeKey(w http.ResponseWriter, r *http.Request) {
+func samePasskey(a, b *store.Key) bool {
+	return a.ID == b.ID || (a.CredentialID != "" && a.CredentialID == b.CredentialID)
+}
+
+func (s *Server) removePasskey(w http.ResponseWriter, r *http.Request) {
 	var req protocol.Approved
 	if err := decode(r, &req); err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	if err := s.checkApproval(r, req.Approval); err != nil {
+	if _, err := s.checkApproval(r, req.Approval); err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	k, err := s.store.RemoveKey(r.Context(), r.PathValue("id"))
-	if errors.Is(err, store.ErrLastKey) {
+	removed, err := s.store.RemovePasskey(r.Context(), r.PathValue("id"))
+	if errors.Is(err, store.ErrLastPasskey) {
 		s.fail(w, r, errorf(http.StatusConflict, "%v", err))
 		return
 	} else if err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	s.log.Info("key removed", "fingerprint", k.Fingerprint, "label", k.Label)
+	for _, k := range removed {
+		s.log.Info("key removed", "fingerprint", k.Fingerprint, "label", k.Label)
+	}
 	s.events.notify()
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -892,7 +987,7 @@ func (s *Server) approveEnrollment(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	if err := s.checkApproval(r, req.Approval); err != nil {
+	if _, err := s.checkApproval(r, req.Approval); err != nil {
 		s.fail(w, r, err)
 		return
 	}

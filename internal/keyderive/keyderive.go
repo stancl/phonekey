@@ -1,6 +1,8 @@
-// Package keyderive mirrors the web app's derivation of an ed25519 key from a
-// passkey's PRF output. The browser is the only real user of the derivation;
-// this copy exists for the simulator and for tests that pin the JS output.
+// Package keyderive lists the key types the web app derives from a passkey's
+// PRF output, and mirrors each derivation. The browser is the only real user
+// of the derivations; the copies here exist for the simulator and for tests
+// that pin the JS output. The server uses the list to know which key types it
+// accepts and which one a passkey logs in with.
 package keyderive
 
 import (
@@ -12,32 +14,63 @@ import (
 )
 
 // DefaultSalt is the PRF salt the web app passes to the passkey. Changing it
-// (or using a different one per purpose) yields an independent key.
+// yields independent keys of every type.
+//
+// TODO: the name is historical. It's the salt for every key type, not just
+// ssh-ed25519, but renaming it would change every derived key.
 const DefaultSalt = "phonekey/ssh-ed25519/v1"
 
-// HKDFInfo separates the SSH key from any other use of the PRF output.
-const HKDFInfo = "phonekey ssh-ed25519 seed v1"
+// Type is one kind of key derived from the PRF output. Each type has its own
+// HKDF info string, so its keys are independent of the other types' keys.
+// The web app's list (web/keys.js) must match this one.
+type Type struct {
+	// Name is the SSH key type, which is also the format of its signatures.
+	Name string
+	// Info is the HKDF info string, fixed for good: changing it changes
+	// every key of this type.
+	Info     string
+	SeedSize int
+	signer   func(seed []byte) (ssh.Signer, error)
+}
 
-// Seed turns 32 bytes of PRF output into an RFC 8032 ed25519 seed.
-func Seed(prf []byte) []byte {
-	seed, err := hkdf.Key(sha256.New, prf, nil, HKDFInfo, ed25519.SeedSize)
+// Types lists the key types, most preferred first. Logging in and approving
+// use the first type a passkey has registered.
+var Types = []Type{
+	{Name: ssh.KeyAlgoED25519, Info: "phonekey ssh-ed25519 seed v1", SeedSize: ed25519.SeedSize, signer: ed25519Signer},
+}
+
+// Lookup returns the type with the given SSH key type name.
+func Lookup(name string) (Type, bool) {
+	for _, t := range Types {
+		if t.Name == name {
+			return t, true
+		}
+	}
+	return Type{}, false
+}
+
+// Seed derives this type's seed: HKDF-SHA-256 over the PRF output, with an
+// empty salt and the type's info string.
+func (t Type) Seed(prf []byte) []byte {
+	seed, err := hkdf.Key(sha256.New, prf, nil, t.Info, t.SeedSize)
 	if err != nil {
 		panic(err) // only fails for absurd lengths
 	}
 	return seed
 }
 
-// Key derives the ed25519 private key for a PRF output.
-func Key(prf []byte) ed25519.PrivateKey {
-	return ed25519.NewKeyFromSeed(Seed(prf))
+// Signer derives this type's key for a PRF output.
+func (t Type) Signer(prf []byte) (ssh.Signer, error) {
+	return t.signer(t.Seed(prf))
 }
 
-// AuthorizedKey formats an ed25519 public key as "ssh-ed25519 AAAA...".
-func AuthorizedKey(pub ed25519.PublicKey) string {
-	k, err := ssh.NewPublicKey(pub)
-	if err != nil {
-		panic(err)
-	}
+func ed25519Signer(seed []byte) (ssh.Signer, error) {
+	return ssh.NewSignerFromKey(ed25519.NewKeyFromSeed(seed))
+}
+
+// AuthorizedKey formats a public key as an authorized_keys line without a
+// comment, e.g. "ssh-ed25519 AAAA...".
+func AuthorizedKey(k ssh.PublicKey) string {
 	b := ssh.MarshalAuthorizedKey(k)
 	return string(b[:len(b)-1])
 }

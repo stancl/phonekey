@@ -142,29 +142,29 @@ func main() {
 
 type keySet struct {
 	mu   sync.RWMutex
-	keys []ssh.PublicKey
+	keys []agent.Key
 	log  *slog.Logger
 }
 
-func (k *keySet) get() []ssh.PublicKey {
+func (k *keySet) get() []agent.Key {
 	k.mu.RLock()
 	defer k.mu.RUnlock()
 	return k.keys
 }
 
 func (k *keySet) set(text string) error {
-	var keys []ssh.PublicKey
+	var keys []agent.Key
 	sc := bufio.NewScanner(strings.NewReader(text))
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		pk, _, _, _, err := ssh.ParseAuthorizedKey([]byte(line))
+		pk, comment, _, _, err := ssh.ParseAuthorizedKey([]byte(line))
 		if err != nil {
 			return fmt.Errorf("bad key line %q: %w", line, err)
 		}
-		keys = append(keys, pk)
+		keys = append(keys, agent.Key{PublicKey: pk, Comment: comment})
 	}
 	k.mu.Lock()
 	k.keys = keys

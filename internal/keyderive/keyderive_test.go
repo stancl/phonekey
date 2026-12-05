@@ -2,17 +2,47 @@ package keyderive
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/hex"
 	"testing"
 )
 
-// The web app's derivation must produce the same key; the browser e2e test
-// checks ed25519.js against Seed for the same input.
-func TestSeedIsStable(t *testing.T) {
+// The web app's derivations must produce the same keys; the browser e2e test
+// checks web/keys.js against these for the same input.
+func TestSeedsAreStable(t *testing.T) {
 	prf := bytes.Repeat([]byte{0x42}, 32)
-	got := hex.EncodeToString(Seed(prf))
-	const want = "37df986c47af038c0602b7f9c4418a0f752c9fa52ea4691026f4a1b0e3a73451"
-	if got != want {
-		t.Fatalf("Seed changed: got %s, want %s (changing it changes every derived key)", got, want)
+	want := map[string]string{
+		"ssh-ed25519": "37df986c47af038c0602b7f9c4418a0f752c9fa52ea4691026f4a1b0e3a73451",
+	}
+	for _, typ := range Types {
+		if got := hex.EncodeToString(typ.Seed(prf)); got != want[typ.Name] {
+			t.Errorf("%s seed changed: got %s, want %s (changing it changes every key of this type)", typ.Name, got, want[typ.Name])
+		}
+	}
+	if len(want) != len(Types) {
+		t.Errorf("%d types, %d pinned seeds", len(Types), len(want))
+	}
+}
+
+func TestSigners(t *testing.T) {
+	prf := bytes.Repeat([]byte{0x42}, 32)
+	for _, typ := range Types {
+		s, err := typ.Signer(prf)
+		if err != nil {
+			t.Fatalf("%s: %v", typ.Name, err)
+		}
+		if s.PublicKey().Type() != typ.Name {
+			t.Errorf("%s signer has a %s key", typ.Name, s.PublicKey().Type())
+		}
+		sig, err := s.Sign(rand.Reader, []byte("data"))
+		if err != nil {
+			t.Fatalf("%s: %v", typ.Name, err)
+		}
+		if sig.Format != typ.Name {
+			t.Errorf("%s signature format %s", typ.Name, sig.Format)
+		}
+		if err := s.PublicKey().Verify([]byte("data"), sig); err != nil {
+			t.Errorf("%s: %v", typ.Name, err)
+		}
 	}
 }

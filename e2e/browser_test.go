@@ -5,7 +5,6 @@ package e2e
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"fmt"
 	"net"
 	"net/http"
@@ -13,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -105,13 +105,23 @@ func TestBrowser(t *testing.T) {
 	)
 	shot(t, browser, "1-pair")
 
-	// The page's HKDF step must match the Go mirror exactly.
-	seedHex := evalAsync[string](t, browser, `import('/ed25519.js').then(async (m) => {
-		const seed = await m.deriveSeed(new Uint8Array(32).fill(0x42), 'phonekey ssh-ed25519 seed v1');
-		return Array.from(seed, (b) => b.toString(16).padStart(2, '0')).join('');
+	// The page's key types, in order, and their keys must match the Go
+	// mirror exactly.
+	jsKeys := evalAsync[[]string](t, browser, `import('/keys.js').then(async (m) => {
+		const keyring = await m.deriveKeys(new Uint8Array(32).fill(0x42));
+		keyring.wipe();
+		return keyring.keys.map((k) => k.authorized);
 	})`)
-	if want := hex.EncodeToString(keyderive.Seed(bytes.Repeat([]byte{0x42}, 32))); seedHex != want {
-		t.Fatalf("JS seed %s != Go seed %s", seedHex, want)
+	var goKeys []string
+	for _, typ := range keyderive.Types {
+		s, err := typ.Signer(bytes.Repeat([]byte{0x42}, 32))
+		if err != nil {
+			t.Fatal(err)
+		}
+		goKeys = append(goKeys, keyderive.AuthorizedKey(s.PublicKey()))
+	}
+	if !slices.Equal(jsKeys, goKeys) {
+		t.Fatalf("JS keys %q != Go keys %q", jsKeys, goKeys)
 	}
 	tests := evalAsync[map[string]map[string]any](t, browser,
 		`import('/ed25519.js').then(async (m) => ({webcrypto: await m.selfTest('webcrypto'), noble: await m.selfTest('noble')}))`)
@@ -129,13 +139,17 @@ func TestBrowser(t *testing.T) {
 	); err != nil {
 		t.Fatalf("pairing: %v (page error: %s)", err, pageError(browser))
 	}
-	paired := text(t, browser, "paired-key-text")
+	shot(t, browser, "1a-paired")
+	paired := evalAsync[[]string](t, browser, `Promise.resolve([...document.querySelectorAll('#paired-keys code')].map((c) => c.textContent))`)
 	do(t, browser, chromedp.Click(chromedp.ID("paired-key-done")), chromedp.WaitVisible(chromedp.ID("requests")))
 	keys, _ := st.Keys(ctx)
-	if len(keys) != 1 || !strings.HasPrefix(paired, keys[0].PublicKey) {
+	if len(keys) != len(keyderive.Types) || len(paired) != len(keys) {
 		t.Fatalf("paired %q, stored %+v", paired, keys)
 	}
-	t.Logf("paired key: %s", keys[0].PublicKey)
+	for _, k := range keys {
+		t.Logf("paired key: %s", k.PublicKey)
+	}
+	// The dev box side signs with the passkey's most preferred key.
 	pk, _, _, _, err := ssh.ParseAuthorizedKey([]byte(keys[0].PublicKey))
 	if err != nil {
 		t.Fatal(err)
@@ -191,7 +205,7 @@ func TestBrowser(t *testing.T) {
 	defer aln.Close()
 	go agent.New(agent.Config{
 		Backend:  devbox,
-		Keys:     func() []ssh.PublicKey { return []ssh.PublicKey{pk} },
+		Keys:     func() []agent.Key { return []agent.Key{{PublicKey: pk}} },
 		Deadline: 30 * time.Second,
 		Logger:   testLogger(t),
 	}).Serve(aln)
@@ -390,7 +404,7 @@ func TestBrowser(t *testing.T) {
 		}
 		extra = append(extra, p)
 	}
-	removeKey := func(label string) {
+	removePasskey := func(label string) {
 		t.Helper()
 		do(t, browser,
 			chromedp.Evaluate[chromedp.Void](`window.confirm = () => true`),
@@ -418,12 +432,12 @@ func TestBrowser(t *testing.T) {
 	}
 	do(t, browser, chromedp.Evaluate[chromedp.Void](`document.getElementById('setup-details').open = true`))
 	shot(t, browser, "6-keys")
-	removeKey("accidental one")
+	removePasskey("accidental one")
 	do(t, browser, chromedp.Poll[chromedp.Void](`!document.getElementById('keys').textContent.includes('accidental one')`))
 	if _, err := extra[0].Pending(ctx); err == nil {
 		t.Fatal("removed key's session still works")
 	}
-	removeKey("virtual authenticator")
+	removePasskey("virtual authenticator")
 	do(t, browser, chromedp.WaitVisible(chromedp.ID("pair")))
 	if keys, _ := st.Keys(ctx); len(keys) != 1 || keys[0].Label != "accidental two" {
 		t.Fatalf("keys left: %+v", keys)
@@ -435,7 +449,7 @@ func TestBrowser(t *testing.T) {
 
 func verifyDiag(t *testing.T, diag, impl string) {
 	t.Helper()
-	if !strings.Contains(diag, "# implementation: "+impl) {
+	if !strings.Contains(diag, "# Ed25519 implementation: "+impl) {
 		t.Fatalf("diagnostics used the wrong implementation, want %s:\n%s", impl, diag)
 	}
 	dir := t.TempDir()
@@ -444,7 +458,7 @@ func verifyDiag(t *testing.T, diag, impl string) {
 	vcmd := exec.Command("sh", script)
 	vcmd.Dir = dir
 	out, err := vcmd.CombinedOutput()
-	if err != nil || !regexp.MustCompile(`Good "phonekey-test" signature for phonekey`).Match(out) {
+	if good := regexp.MustCompile(`Good "phonekey-test" signature for phonekey`).FindAll(out, -1); err != nil || len(good) != len(keyderive.Types) {
 		t.Fatalf("%s diagnostics signature didn't verify: %v\n%s\n--- script:\n%s", impl, err, out, diag)
 	}
 }

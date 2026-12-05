@@ -35,7 +35,8 @@ commands:
   devbox rm NAME
   keys                list registered public keys
   keys rm FINGERPRINT|ID
-                      remove a key: its logins end and its pending requests are denied
+                      remove a passkey, given one of its keys: its keys' logins end
+                      and their pending requests are denied
 `
 
 func main() {
@@ -269,8 +270,8 @@ func devbox(ctx context.Context, st *store.Store, args []string) error {
 
 func keys(ctx context.Context, st *store.Store, args []string) error {
 	if len(args) == 2 && args[0] == "rm" {
-		k, err := st.RemoveKey(ctx, args[1])
-		if err == nil {
+		removed, err := st.RemovePasskey(ctx, args[1])
+		for _, k := range removed {
 			fmt.Printf("removed %s (%s)\n", protocol.CleanLabel(k.Label), k.Fingerprint)
 		}
 		return err

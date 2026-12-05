@@ -38,7 +38,7 @@
     <section id="pair" hidden>
       <h2>Pair a passkey</h2>
       <p>Run <code>phonekeyd pair-code</code> on the backend host and enter the code. Pairing creates a passkey for this site,
-        derives an SSH key from it and registers the public key.</p>
+        derives SSH keys from it and registers their public keys.</p>
       <label>Pairing code <input id="pair-code" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
       <label>Label <input id="pair-label" placeholder="iPhone (iCloud Keychain)"></label>
       <div class="row">
@@ -51,12 +51,11 @@
     </section>
 
     <section id="paired-key" hidden>
-      <h2>Key registered</h2>
-      <p>Add this key to GitHub twice, as an <em>Authentication key</em> and as a <em>Signing key</em>, and to the
-        dev box's git/jj signing config.</p>
-      <pre id="paired-key-text" class="key"></pre>
+      <h2>Keys registered</h2>
+      <p>Add a key to GitHub twice, as an <em>Authentication key</em> and as a <em>Signing key</em>, and use the same
+        key in the dev box's git/jj signing config. They're listed under <em>Notifications, grants and keys</em> too.</p>
+      <ul id="paired-keys" class="plain"></ul>
       <div class="row">
-        <button id="paired-key-copy" class="secondary">Copy</button>
         <button id="paired-key-done">Done</button>
       </div>
     </section>
@@ -86,12 +85,12 @@
           <button id="push-test" class="secondary">Send test</button>
         </div>
         <h3>Grants</h3>
-        <p class="muted"><em>Approve + rest of …</em> keeps the key in this page's memory for a short time and signs
+        <p class="muted"><em>Approve + rest of …</em> keeps the keys in this page's memory for a short time and signs
           further requests from the same command (one <code>jj sign</code>, <code>jj git push</code> or
           <code>git rebase -S</code>) without asking again. Which command a request belongs to comes from the dev box,
           so a compromised dev box could pass a request off as part of it.</p>
         <label>Grant length <select id="grant-seconds"></select></label>
-        <h3>Keys</h3>
+        <h3>Passkeys</h3>
         <ul id="keys" class="plain"></ul>
         <button id="add-key" class="secondary">Add another passkey</button>
         <h3>Session</h3>
@@ -119,7 +118,7 @@
     <section id="diag">
       <details id="diag-details">
         <summary>Diagnostics</summary>
-        <p class="muted">Checks for the PoC: PRF support, Ed25519 correctness, and that every device derives the same key.</p>
+        <p class="muted">Checks for the PoC: PRF support, Ed25519 correctness, and that every device derives the same keys.</p>
         <dl id="env" class="kv"></dl>
         <label>Ed25519 implementation <select id="impl-pref">
           <option value="auto">auto (WebCrypto if it passes the self-test)</option>

@@ -113,23 +113,19 @@ export async function selfTest(name) {
   }
 }
 
-// chooseImpl picks the implementation: "webcrypto" or "noble" force one,
-// "auto" prefers WebCrypto when it passes the self-test.
-export async function chooseImpl(pref = "auto") {
-  if (pref === "noble") return { name: "noble", fromSeed: nobleKey };
+let current = { name: "noble", fromSeed: nobleKey };
+
+// useImpl picks the implementation fromSeed uses: "webcrypto" or "noble"
+// force one, "auto" prefers WebCrypto when it passes the self-test.
+export async function useImpl(pref = "auto") {
+  if (pref === "noble") return (current = { name: "noble", fromSeed: nobleKey });
   const t = await selfTest("webcrypto");
-  if (pref === "webcrypto" || t.ok) return { name: "webcrypto", fromSeed: webcryptoKey, test: t };
-  return { name: "noble", fromSeed: nobleKey, test: t };
+  if (pref === "webcrypto" || t.ok) return (current = { name: "webcrypto", fromSeed: webcryptoKey, test: t });
+  return (current = { name: "noble", fromSeed: nobleKey, test: t });
 }
 
-// deriveSeed mirrors internal/keyderive: HKDF-SHA-256 over the PRF output
-// with an empty salt and a fixed info string.
-export async function deriveSeed(prf, info) {
-  const ikm = await crypto.subtle.importKey("raw", prf, "HKDF", false, ["deriveBits"]);
-  const bits = await crypto.subtle.deriveBits(
-    { name: "HKDF", hash: "SHA-256", salt: new Uint8Array(0), info: new TextEncoder().encode(info) },
-    ikm,
-    256,
-  );
-  return new Uint8Array(bits);
+// fromSeed returns the key for a 32-byte seed, with the implementation
+// useImpl picked: { impl, pub, sign, wipe }.
+export function fromSeed(seed) {
+  return current.fromSeed(seed);
 }

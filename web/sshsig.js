@@ -51,36 +51,34 @@ export function fromHex(s) {
   return Uint8Array.from(s.match(/../g) || [], (h) => parseInt(h, 16));
 }
 
-export function publicKeyBlob(pub) {
-  return concat(sshString("ssh-ed25519"), sshString(pub));
+// authorizedKey formats a public key blob as an authorized_keys line
+// without a comment.
+export function authorizedKey(type, blob) {
+  return type + " " + b64(blob);
 }
 
-export function authorizedKey(pub) {
-  return "ssh-ed25519 " + b64(publicKeyBlob(pub));
-}
-
-export async function fingerprint(pub) {
-  const h = new Uint8Array(await crypto.subtle.digest("SHA-256", publicKeyBlob(pub)));
+export async function fingerprint(blob) {
+  const h = new Uint8Array(await crypto.subtle.digest("SHA-256", blob));
   return "SHA256:" + b64(h).replace(/=+$/, "");
 }
 
 const HASHES = { sha256: "SHA-256", sha512: "SHA-512" };
 
-// sshsigSign produces an armored signature that `ssh-keygen -Y verify`
-// accepts, following OpenSSH's PROTOCOL.sshsig.
-export async function sshsigSign(sign, pub, message, namespace, hashAlg = "sha512") {
+// sshsigSign produces an armored signature by one of the page's keys that
+// `ssh-keygen -Y verify` accepts, following OpenSSH's PROTOCOL.sshsig.
+export async function sshsigSign(key, message, namespace, hashAlg = "sha512") {
   const magic = enc.encode("SSHSIG");
   const h = new Uint8Array(await crypto.subtle.digest(HASHES[hashAlg], message));
   const signed = concat(magic, sshString(namespace), sshString(""), sshString(hashAlg), sshString(h));
-  const sig = await sign(signed);
+  const sig = await key.sign(signed);
   const blob = concat(
     magic,
     u32(1),
-    sshString(publicKeyBlob(pub)),
+    sshString(key.publicKey),
     sshString(namespace),
     sshString(""),
     sshString(hashAlg),
-    sshString(concat(sshString("ssh-ed25519"), sshString(sig))),
+    sshString(concat(sshString(key.type), sshString(sig))),
   );
   const body = b64(blob).match(/.{1,70}/g).join("\n");
   return `-----BEGIN SSH SIGNATURE-----\n${body}\n-----END SSH SIGNATURE-----\n`;

@@ -45,7 +45,7 @@ func TestUpstreamAndBindPolicy(t *testing.T) {
 	phonePub, _, _ := ed25519.GenerateKey(rand.Reader)
 	phoneKey, _ := ssh.NewPublicKey(phonePub)
 	a := New(Config{
-		Keys:               func() []ssh.PublicKey { return []ssh.PublicKey{phoneKey} },
+		Keys:               func() []Key { return []Key{{PublicKey: phoneKey, Comment: "iphone"}} },
 		Upstream:           upSock,
 		RequireSessionBind: true,
 		Backend:            &Backend{URL: "http://127.0.0.1:1", Token: "unused"},
@@ -64,7 +64,7 @@ func TestUpstreamAndBindPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(keys) != 2 || keys[0].Comment != "phonekey" || keys[1].Comment != "upstream" {
+	if len(keys) != 2 || keys[0].Comment != "phonekey iphone" || keys[1].Comment != "upstream" {
 		t.Fatalf("keys: %v", keys)
 	}
 

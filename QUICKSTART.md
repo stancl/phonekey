@@ -66,11 +66,12 @@ out of "your devices", and allow connections only from your devices.
 1. Open `https://phonekey.YOURTAILNET.ts.net` in Safari, then Share → **Add to
    Home Screen**, and open phonekey from the home screen. Push notifications
    only work in the installed app.
-2. On the host: `sudo phonekeyd-ctl you pair-code`. Enter the code in the app.
+2. On the host: `sudo phonekeyd-ctl you pair-code`. Enter the code in the app,
+   and a label for the passkey, e.g. `iphone`.
 3. Tap **Create passkey**. For iCloud Keychain, pick *Passwords* if iOS offers
    1Password first. If you already have a phonekey passkey for this hostname,
    tap **Use an existing passkey** instead.
-4. Copy the `ssh-ed25519 …` key it shows.
+4. Copy the `ssh-ed25519` key it shows.
 5. Under **Notifications, grants and keys**: **Enable notifications**, then
    **Send test**.
 
@@ -150,23 +151,23 @@ it already goes through the agent and `~/.ssh/active_auth.pub`.
 
 ## 4. Your keys and tools
 
-Save the phone key, and make it the active one. The agent lists it with the
-comment `phonekey`, next to the 1Password keys:
+Save the phone key, and make it the active one. The agent lists the phone keys
+next to the 1Password keys, with the comment `phonekey` and the passkey's
+label:
 
 ```sh
-SSH_AUTH_SOCK=$XDG_RUNTIME_DIR/phonekey-agent.sock ssh-add -L | grep ' phonekey$' > ~/.ssh/phonekey.pub
+SSH_AUTH_SOCK=$XDG_RUNTIME_DIR/phonekey-agent.sock ssh-add -L | grep '^ssh-ed25519 .* phonekey iphone$' > ~/.ssh/phonekey.pub
 phonekey-use phone
 ```
 
 ```nu
 # the same in nushell
-with-env { SSH_AUTH_SOCK: $"($env.XDG_RUNTIME_DIR)/phonekey-agent.sock" } { ssh-add -L } | lines | where ($it | str ends-with ' phonekey') | save -f ~/.ssh/phonekey.pub
+with-env { SSH_AUTH_SOCK: $"($env.XDG_RUNTIME_DIR)/phonekey-agent.sock" } { ssh-add -L } | lines | where ($it | str starts-with 'ssh-ed25519 ') and ($it | str ends-with ' phonekey iphone') | save -f ~/.ssh/phonekey.pub
 phonekey-use phone
 ```
 
 `ssh-keygen -lf ~/.ssh/phonekey.pub` should print the fingerprint the app
-shows. With several passkeys registered, every one is listed; keep the line
-that matches.
+shows.
 
 Check that signing works, before touching any other config:
 
