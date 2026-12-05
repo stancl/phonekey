@@ -9,6 +9,9 @@ package. Only the files the page imports, directly or not, are copied. Their
 imports of other `@noble/` packages resolve through the import map in
 `index.html`.
 
+- `@noble/post-quantum` 0.7.1, for `ml-dsa.js` (ML-DSA-44):
+  https://registry.npmjs.org/@noble/post-quantum/-/post-quantum-0.7.1.tgz
+  integrity sha512-+P9981IiAnVh+rmcubozzVwrEy3XsN/tMhTnvsjV9VDaYpOnNCqWqKo2FLWxbu92YHfjGIlE5XnW175UK+ln+Q==
 - `@noble/curves` 2.4.0, for `nist.js` (P-384):
   https://registry.npmjs.org/@noble/curves/-/curves-2.4.0.tgz
   integrity sha512-P4/62zrgfH33CneE3Dn4WhJVA22YUU0eR51wKIan4NVRvwsA0YnPTwWGpNbpuacSujmSFLvyzpyuR30+fbq2Ew==

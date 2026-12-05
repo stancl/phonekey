@@ -10,10 +10,17 @@
 // page holds for it are zeroed. It copies whatever it keeps of the seed.
 
 import * as ed25519 from "./ed25519.js";
+import * as mldsa from "./mldsa.js";
 import * as p384 from "./p384.js";
 import { authorizedKey, concat, fingerprint, sshString } from "./sshsig.js";
 
 export const KEY_TYPES = [
+  {
+    name: "ssh-mldsa44-ed25519",
+    info: "phonekey ssh-mldsa44-ed25519 seed v1",
+    seedLength: mldsa.SEED_LENGTH,
+    derive: mldsa.fromSeed,
+  },
   {
     name: "ecdsa-sha2-nistp384",
     info: "phonekey ecdsa-sha2-nistp384 seed v1",

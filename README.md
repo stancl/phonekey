@@ -10,8 +10,8 @@
 >    `signRequest`, `approve`, the grant functions (`startGrant`, `endGrant`,
 >    `runGrant`), and how request details are rendered (`h`, `renderDetails`,
 >    `renderContext`).
-> 2. **`web/keys.js`, `web/p384.js`, `web/ed25519.js` and `web/sshsig.js`:**
->    key derivation, signing, and the SSH wire encoding.
+> 2. **`web/keys.js`, `web/mldsa.js`, `web/p384.js`, `web/ed25519.js` and
+>    `web/sshsig.js`:** key derivation, signing, and the SSH wire encoding.
 > 3. **The top of `internal/server/server.go`:**
 >    - the routes, static file serving and the CSP
 >    - the `sameOrigin` and `session` wrappers, `checkProof` and
@@ -28,8 +28,8 @@ desktop browser.
 An ssh-agent on the dev box passes every signing request to a small backend,
 `phonekeyd`. The backend sends a push notification to its web app. You see what's
 being signed, approve with Face ID, and the page derives ordinary SSH keys
-(`ecdsa-sha2-nistp384` and `ssh-ed25519`) from the passkey, signs in the browser
-and forgets them. No private key is stored anywhere: not on the dev box, not on
+(`ssh-mldsa44-ed25519`, `ecdsa-sha2-nistp384` and `ssh-ed25519`) from the
+passkey, signs in the browser and forgets them. No private key is stored anywhere: not on the dev box, not on
 the backend, not in a vault.
 
 - [Setting up](#setting-up)
@@ -253,7 +253,9 @@ Add it with **Add another passkey** while logged in.
 
 After pairing, the page shows the passkey's keys, one of each type. Add the
 `ecdsa-sha2-nistp384` key on GitHub twice, as an **Authentication key** and as a
-**Signing key**: it's the strongest of them that GitHub accepts. A passkey paired
+**Signing key**: it's the strongest of them that GitHub accepts so far.
+GitHub doesn't take `ssh-mldsa44-ed25519` keys yet; OpenSSH 10.6 does, for
+logins and for `ssh-keygen -Y verify`. A passkey paired
 before phonekey derived a type gets its key with **Add …** under
 *Notifications, grants and keys*.
 
@@ -525,18 +527,25 @@ ln -sfn ~/.ssh/phonekey.pub ~/.ssh/active_auth.pub
    type's own (e.g. `phonekey ssh-ed25519 seed v1`), gives each type an
    independent seed. Tests pin the seeds, and the browser test checks that the
    page derives the same keys as the Go mirror.
-4. **ECDSA P-384.** The vendored noble-curves turns the 72-byte seed into the
+4. **ML-DSA-44 + Ed25519** (`ssh-mldsa44-ed25519`, OpenSSH's composite, as
+   `golang.org/x/crypto/ssh` implements it). The 64-byte seed is the
+   composite private key: the ML-DSA-44 seed, then the Ed25519 seed. Both
+   halves sign the same message representative (a fixed prefix and label, and
+   the message's SHA-512 hash), and the signature is the two concatenated. The
+   vendored noble-post-quantum signs with ML-DSA-44 and noble-ed25519 with
+   Ed25519. This is the most preferred type, so logins and approvals use it.
+5. **ECDSA P-384.** The vendored noble-curves turns the 72-byte seed into the
    private scalar (`randomSecretKey`: the seed mod n−1, plus 1) and computes
    the public point. The page imports both into WebCrypto, which signs.
-5. **Ed25519.** The page imports the seed into WebCrypto Ed25519, or into the
+6. **Ed25519.** The page imports the seed into WebCrypto Ed25519, or into the
    vendored `noble-ed25519` when WebCrypto fails the RFC 8032 test vectors.
    Every WebCrypto signature is also checked with noble and redone with noble
    if it's wrong.
-6. **Signing.** The page derives the passkey's keys, signs with the one a
+7. **Signing.** The page derives the passkey's keys, signs with the one a
    request names, and drops the keys and the PRF output.
-7. **Unused passkey parts.** The passkey's own WebAuthn key pair is never used,
+8. **Unused passkey parts.** The passkey's own WebAuthn key pair is never used,
    and assertions aren't verified. Only PRF matters.
-8. **Rotation.** Changing the salt (`phonekeyd serve --salt`) gives new,
+9. **Rotation.** Changing the salt (`phonekeyd serve --salt`) gives new,
    independent keys from the same passkey.
 
 ### Request flow
@@ -578,9 +587,9 @@ deletes resolved ones after `--retention` (7 days).
 | `cmd/phonekey-keygen` | the jj shim; also points git and jj at the agent's socket without `SSH_AUTH_SOCK` |
 | `web/app.js` | the page: pairing, login, approvals, dev box enrollments and removal, grants, push, Recent, diagnostics |
 | `web/keys.js` | the key types, deriving a passkey's keys from its PRF output |
-| `web/p384.js`, `web/ed25519.js`, `web/sshsig.js` | P-384 and Ed25519 keys and signing; SSH wire encoding and SSHSIG armor |
+| `web/mldsa.js`, `web/p384.js`, `web/ed25519.js`, `web/sshsig.js` | the keys of each type and signing with them; SSH wire encoding and SSHSIG armor |
 | `web/sw.js` | the service worker: shows a notification for every push, opens the request on click |
-| `web/vendor/` | `@noble/ed25519` 3.2.0, and the files the page uses of `@noble/curves` and `@noble/hashes` 2.4.0, unmodified (integrity hashes in `web/vendor/README.md`) |
+| `web/vendor/` | `@noble/ed25519` 3.2.0, and the files the page uses of `@noble/post-quantum` 0.7.1 and `@noble/curves` and `@noble/hashes` 2.4.0, unmodified (integrity hashes in `web/vendor/README.md`) |
 | `internal/sim`, `cmd/phonekey-sim` | a fake approver for tests and manual testing (see [Development](#development)) |
 | `e2e/` | end-to-end tests (see [Development](#development)) |
 | `flake.nix` | the devshell; packages `phonekeyd` (server) and `phonekey-agent` (agent and jj shim), `default` with both; NixOS modules `phonekeyd` (`services.phonekeyd.instances`) and `phonekey-agent` (`programs.phonekey-agent.users`), `default` with both |
@@ -798,11 +807,12 @@ Everything outside the Go standard library, by where it runs.
 | Dependency | Used for |
 | --- | --- |
 | `@noble/ed25519` 3.2.0, vendored as `web/vendor/noble-ed25519.js` | always: computing the public key and checking every WebCrypto signature; signing when WebCrypto fails the RFC 8032 vectors |
+| `@noble/post-quantum` 0.7.1, vendored in `web/vendor/@noble/post-quantum/` | ML-DSA-44, the post-quantum half of `ssh-mldsa44-ed25519`: the key from its seed, and signing |
 | `@noble/curves` 2.4.0, vendored in `web/vendor/@noble/curves/` | P-384: the private scalar from the seed, and the public point |
-| `@noble/hashes` 2.4.0, vendored in `web/vendor/@noble/hashes/` | imported by `@noble/curves` |
+| `@noble/hashes` 2.4.0, vendored in `web/vendor/@noble/hashes/` | imported by the other two |
 
-They're unmodified from npm. Of `@noble/curves` and `@noble/hashes`, only the
-files the page imports, directly or not, are copied. The integrity hashes of the
+They're unmodified from npm. Of the `@noble/` packages, only the files the page
+imports, directly or not, are copied. The integrity hashes of the
 packages are in `web/vendor/README.md`. Nothing else runs in the page: the CSP
 blocks other origins.
 
@@ -890,7 +900,8 @@ nix flake check                # the unit tests in Nix's sandbox, with the packa
 
 - **`TestGit`, `TestJJ`, `TestCancelAndDeadline`** use OpenSSH, git and jj
   against a throwaway sshd container (`e2e/sshd`), with `internal/sim` approving.
-  They cover:
+  They use the P-384 key, the one GitHub gets: the container's OpenSSH (Alpine
+  3.22's 10.0) predates `ssh-mldsa44-ed25519`. They cover:
   - clone, signed commit and tag, push and deny
   - the shared scope of a 3-commit `git rebase -S`
   - `jj git push` with sign-on-push: 2 signatures plus 1 login in one scope,
@@ -899,6 +910,8 @@ nix flake check                # the unit tests in Nix's sandbox, with the packa
 - **`TestBrowser`** drives the real page in headless Chromium, with a virtual
   authenticator that supports PRF:
   - pairing, and the JS key types and derivations matching Go
+  - signing through the agent with the most preferred key, the
+    `ssh-mldsa44-ed25519` one, checked by the host's `ssh-keygen` and git
   - enrolling the dev box: the page showing the dev box's code, approving
   - a second enrollment under the same name shown as a replacement, denied
   - approving `ssh-keygen` signatures, and late arrivals not being preselected
@@ -952,6 +965,12 @@ bin/phonekey-sim watch --ask
   - The list could differ from what's actually signed, e.g. when jj skips
     commits that are already signed.
   - Like all dev box context, it's unverified.
+- **`ssh-mldsa44-ed25519` on GitHub.** GitHub's signature verification library
+  (`github/ssh_data`) added it in December 2026 (`github/ssh_data#92`), but
+  GitHub doesn't accept such keys yet. Once it does, that key can replace the P-384 one
+  there.
+- **Logins with `ssh-mldsa44-ed25519` in the e2e tests.** The sshd container
+  needs OpenSSH 10.6 or later, which no Alpine release has yet (only edge).
 - **The PRF salt's name.** It's `phonekey/ssh-ed25519/v1` for every key type,
   because renaming it would change every derived key. A new salt would mean
   registering every passkey's keys again, and replacing them on GitHub. Marked

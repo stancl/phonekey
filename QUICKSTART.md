@@ -71,7 +71,9 @@ out of "your devices", and allow connections only from your devices.
 3. Tap **Create passkey**. For iCloud Keychain, pick *Passwords* if iOS offers
    1Password first. If you already have a phonekey passkey for this hostname,
    tap **Use an existing passkey** instead.
-4. Copy the `ecdsa-sha2-nistp384` key it shows.
+4. Copy the `ecdsa-sha2-nistp384` key it shows. It's the strongest of the
+   passkey's keys that GitHub accepts so far; the `ssh-mldsa44-ed25519` one
+   isn't yet.
 5. Under **Notifications, grants and keys**: **Enable notifications**, then
    **Send test**.
 

@@ -199,7 +199,7 @@ func (s *Server) routes() {
 
 // csp allows the page's own files, plus the import map in index.html by its
 // hash (TestCSPAllowsImportMap checks it).
-const csp = "default-src 'none'; script-src 'self' 'sha256-PABa+Lg75IA9Aj6Gdv/g7tjtDzcsgKSHlsL+JjrSHac='; " +
+const csp = "default-src 'none'; script-src 'self' 'sha256-V/k08lABqO/bvwOIHwp1hR77lOgAwVbknSHOeh7qm5A='; " +
 	"style-src 'self'; img-src 'self' data:; connect-src 'self'; worker-src 'self'; manifest-src 'self'; " +
 	"base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 

@@ -871,10 +871,12 @@ async function renderEnv() {
 
 async function diagDerive() {
   const { prf } = await getPRF();
+  const start = performance.now();
   const keyring = await deriveKeys(prf);
+  const ms = Math.round(performance.now() - start);
   keyring.wipe();
   const out = $("diag-out");
-  out.textContent = keyring.keys.map((k) => `${k.authorized}\n${k.fingerprint}`).join("\n\n");
+  out.textContent = [...keyring.keys.map((k) => `${k.authorized}\n${k.fingerprint}`), `derived in ${ms} ms`].join("\n\n");
   out.hidden = false;
 }
 
@@ -886,9 +888,12 @@ async function diagSign() {
   const message = `phonekey test ${new Date().toISOString()}`;
   const lines = ["# Verify on any machine with OpenSSH:", "cat > allowed_signers <<'EOF'"];
   lines.push(...keyring.keys.map((k) => `phonekey ${k.authorized}`), "EOF");
+  const times = [];
   try {
     for (const k of keyring.keys) {
+      const start = performance.now();
       const armored = await sshsigSign(k, enc.encode(message), "phonekey-test");
+      times.push(`# ${k.type}: signed in ${Math.round(performance.now() - start)} ms`);
       lines.push(
         `cat > ${k.type}.sig <<'EOF'`,
         armored.trimEnd(),
@@ -899,7 +904,7 @@ async function diagSign() {
   } finally {
     keyring.wipe();
   }
-  lines.push("", `# Ed25519 implementation: ${keyring.keys.find((k) => k.type === "ssh-ed25519").impl}`);
+  lines.push("", ...times, `# Ed25519 implementation: ${keyring.keys.find((k) => k.type === "ssh-ed25519").impl}`);
   const out = $("diag-out");
   out.textContent = lines.join("\n");
   out.hidden = false;

@@ -39,6 +39,7 @@ type Type struct {
 // Types lists the key types, most preferred first. Logging in and approving
 // use the first type a passkey has registered.
 var Types = []Type{
+	{Name: ssh.KeyAlgoMLDSA44Ed25519, Info: "phonekey ssh-mldsa44-ed25519 seed v1", SeedSize: 64, signer: mldsa44Ed25519Signer},
 	{Name: ssh.KeyAlgoECDSA384, Info: "phonekey ecdsa-sha2-nistp384 seed v1", SeedSize: 72, signer: p384Signer},
 	{Name: ssh.KeyAlgoED25519, Info: "phonekey ssh-ed25519 seed v1", SeedSize: ed25519.SeedSize, signer: ed25519Signer},
 }
@@ -70,6 +71,16 @@ func (t Type) Signer(prf []byte) (ssh.Signer, error) {
 
 func ed25519Signer(seed []byte) (ssh.Signer, error) {
 	return ssh.NewSignerFromKey(ed25519.NewKeyFromSeed(seed))
+}
+
+// mldsa44Ed25519Signer takes the seed as the composite private key: the
+// ML-DSA-44 seed, then the Ed25519 seed.
+func mldsa44Ed25519Signer(seed []byte) (ssh.Signer, error) {
+	k, err := ssh.NewCompositePrivateKey(ssh.KeyAlgoMLDSA44Ed25519, seed)
+	if err != nil {
+		return nil, err
+	}
+	return ssh.NewSignerFromKey(k)
 }
 
 // p384Signer mirrors noble-curves' randomSecretKey: the private scalar is the

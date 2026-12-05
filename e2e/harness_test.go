@@ -123,14 +123,17 @@ func newHarness(t *testing.T, deadline time.Duration) *harness {
 	if err := h.phone.Pair(ctx, code, "e2e phone"); err != nil {
 		t.Fatal(err)
 	}
+	// The key GitHub gets. The sshd container's OpenSSH (Alpine 3.22)
+	// predates ssh-mldsa44-ed25519, so it couldn't take the most preferred.
+	phoneKey := h.phone.PublicKeyOfType(ssh.KeyAlgoECDSA384)
 	h.pubFile = filepath.Join(h.dir, "phone.pub")
-	os.WriteFile(h.pubFile, []byte(h.phone.PublicKey()+" phonekey\n"), 0o644)
-	os.WriteFile(filepath.Join(h.dir, "allowed_signers"), []byte("test@example.com "+h.phone.PublicKey()+"\n"), 0o644)
+	os.WriteFile(h.pubFile, []byte(phoneKey+" phonekey\n"), 0o644)
+	os.WriteFile(filepath.Join(h.dir, "allowed_signers"), []byte("test@example.com "+phoneKey+"\n"), 0o644)
 
 	// sshd container
 	cmdOut(t, "docker", "build", "-q", "-t", image, filepath.Join(repoRoot(t), "e2e", "sshd"))
 	authKeys := filepath.Join(h.dir, "authorized_keys")
-	os.WriteFile(authKeys, []byte(h.phone.PublicKey()+"\n"), 0o644)
+	os.WriteFile(authKeys, []byte(phoneKey+"\n"), 0o644)
 	name := fmt.Sprintf("phonekey-e2e-%d", time.Now().UnixNano())
 	cmdOut(t, "docker", "run", "-d", "--rm", "--name", name, "-p", "127.0.0.1::22",
 		"-v", authKeys+":/etc/ssh/authorized_keys/git:ro", image)
@@ -148,7 +151,7 @@ func newHarness(t *testing.T, deadline time.Duration) *harness {
 	waitTCP(t, "127.0.0.1:"+h.port)
 
 	// Agent
-	pk, _, _, _, _ := ssh.ParseAuthorizedKey([]byte(h.phone.PublicKey()))
+	pk, _, _, _, _ := ssh.ParseAuthorizedKey([]byte(phoneKey))
 	h.sock = filepath.Join(h.dir, "agent.sock")
 	ln, err := net.Listen("unix", h.sock)
 	if err != nil {
