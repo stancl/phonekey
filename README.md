@@ -10,8 +10,8 @@
 >    `signRequest`, `approve`, the grant functions (`startGrant`, `endGrant`,
 >    `runGrant`), and how request details are rendered (`h`, `renderDetails`,
 >    `renderContext`).
-> 2. **`web/keys.js`, `web/ed25519.js` and `web/sshsig.js`:** key derivation,
->    signing, and the SSH wire encoding.
+> 2. **`web/keys.js`, `web/p384.js`, `web/ed25519.js` and `web/sshsig.js`:**
+>    key derivation, signing, and the SSH wire encoding.
 > 3. **The top of `internal/server/server.go`:**
 >    - the routes, static file serving and the CSP
 >    - the `sameOrigin` and `session` wrappers, `checkProof` and
@@ -27,10 +27,10 @@ desktop browser.
 
 An ssh-agent on the dev box passes every signing request to a small backend,
 `phonekeyd`. The backend sends a push notification to its web app. You see what's
-being signed, approve with Face ID, and the page derives an ordinary
-`ssh-ed25519` key from the passkey, signs in the browser and forgets the key. No
-private key is stored anywhere: not on the dev box, not on the backend, not in a
-vault.
+being signed, approve with Face ID, and the page derives ordinary SSH keys
+(`ecdsa-sha2-nistp384` and `ssh-ed25519`) from the passkey, signs in the browser
+and forgets them. No private key is stored anywhere: not on the dev box, not on
+the backend, not in a vault.
 
 - [Setting up](#setting-up)
 - [Using it](#using-it)
@@ -251,8 +251,11 @@ tap **Log in with passkey** there instead of pairing again: the same passkey
 derives the same key. A passkey from another provider derives a different key.
 Add it with **Add another passkey** while logged in.
 
-After pairing, the page shows the `ssh-ed25519 …` key. Add it on GitHub twice,
-as an **Authentication key** and as a **Signing key**.
+After pairing, the page shows the passkey's keys, one of each type. Add the
+`ecdsa-sha2-nistp384` key on GitHub twice, as an **Authentication key** and as a
+**Signing key**: it's the strongest of them that GitHub accepts. A passkey paired
+before phonekey derived a type gets its key with **Add …** under
+*Notifications, grants and keys*.
 
 ### 3. Run the agent on each dev box
 
@@ -296,7 +299,7 @@ phonekey-agent --backend https://phonekey.<tailnet>.ts.net --token-file ~/.confi
   all and `grep ' phonekey iphone$'` one passkey's. The line's first word picks
   the key type:
   ```sh
-  SSH_AUTH_SOCK=$XDG_RUNTIME_DIR/phonekey-agent.sock ssh-add -L | grep '^ssh-ed25519 .* phonekey iphone$' > ~/.ssh/phonekey.pub
+  SSH_AUTH_SOCK=$XDG_RUNTIME_DIR/phonekey-agent.sock ssh-add -L | grep '^ecdsa-sha2-nistp384 .* phonekey iphone$' > ~/.ssh/phonekey.pub
   ```
 
 On NixOS, `phonekey.nixosModules.phonekey-agent` sets this up per user:
@@ -522,15 +525,18 @@ ln -sfn ~/.ssh/phonekey.pub ~/.ssh/active_auth.pub
    type's own (e.g. `phonekey ssh-ed25519 seed v1`), gives each type an
    independent seed. Tests pin the seeds, and the browser test checks that the
    page derives the same keys as the Go mirror.
-4. **Ed25519.** The page imports the seed into WebCrypto Ed25519, or into the
+4. **ECDSA P-384.** The vendored noble-curves turns the 72-byte seed into the
+   private scalar (`randomSecretKey`: the seed mod n−1, plus 1) and computes
+   the public point. The page imports both into WebCrypto, which signs.
+5. **Ed25519.** The page imports the seed into WebCrypto Ed25519, or into the
    vendored `noble-ed25519` when WebCrypto fails the RFC 8032 test vectors.
    Every WebCrypto signature is also checked with noble and redone with noble
    if it's wrong.
-5. **Signing.** The page derives the passkey's keys, signs with the one a
+6. **Signing.** The page derives the passkey's keys, signs with the one a
    request names, and drops the keys and the PRF output.
-6. **Unused passkey parts.** The passkey's own WebAuthn key pair is never used,
+7. **Unused passkey parts.** The passkey's own WebAuthn key pair is never used,
    and assertions aren't verified. Only PRF matters.
-7. **Rotation.** Changing the salt (`phonekeyd serve --salt`) gives new,
+8. **Rotation.** Changing the salt (`phonekeyd serve --salt`) gives new,
    independent keys from the same passkey.
 
 ### Request flow
@@ -572,9 +578,9 @@ deletes resolved ones after `--retention` (7 days).
 | `cmd/phonekey-keygen` | the jj shim; also points git and jj at the agent's socket without `SSH_AUTH_SOCK` |
 | `web/app.js` | the page: pairing, login, approvals, dev box enrollments and removal, grants, push, Recent, diagnostics |
 | `web/keys.js` | the key types, deriving a passkey's keys from its PRF output |
-| `web/ed25519.js`, `web/sshsig.js` | Ed25519 keys and signing; SSH wire encoding and SSHSIG armor |
+| `web/p384.js`, `web/ed25519.js`, `web/sshsig.js` | P-384 and Ed25519 keys and signing; SSH wire encoding and SSHSIG armor |
 | `web/sw.js` | the service worker: shows a notification for every push, opens the request on click |
-| `web/vendor/noble-ed25519.js` | `@noble/ed25519` 3.2.0, unmodified (integrity hash in `web/vendor/README.md`) |
+| `web/vendor/` | `@noble/ed25519` 3.2.0, and the files the page uses of `@noble/curves` and `@noble/hashes` 2.4.0, unmodified (integrity hashes in `web/vendor/README.md`) |
 | `internal/sim`, `cmd/phonekey-sim` | a fake approver for tests and manual testing (see [Development](#development)) |
 | `e2e/` | end-to-end tests (see [Development](#development)) |
 | `flake.nix` | the devshell; packages `phonekeyd` (server) and `phonekey-agent` (agent and jj shim), `default` with both; NixOS modules `phonekeyd` (`services.phonekeyd.instances`) and `phonekey-agent` (`programs.phonekey-agent.users`), `default` with both |
@@ -633,7 +639,8 @@ deletes resolved ones after `--retention` (7 days).
 - **Cross-site requests.** State-changing web calls must come from the same
   origin: `Sec-Fetch-Site: same-origin`, or a matching `Origin` header.
 - **Content security policy.** The page has a strict CSP: `script-src 'self'`,
-  no inline code, nothing from other origins.
+  nothing from other origins, and no inline code but the import map, which the
+  CSP allows by its hash (a test checks the hash).
 - **Push hold-back.** When a request comes from a command that had a signature
   approved within `--max-grant`, its push waits 2 s. It's dropped if a grant
   signed the request meanwhile, so auto-signed requests don't each notify.
@@ -680,7 +687,8 @@ deletes resolved ones after `--retention` (7 days).
 ### Page
 
 - **No build step.** The page is plain ES modules with no framework and no
-  third-party code apart from the vendored noble. All DOM is built with a small
+  third-party code apart from the vendored noble. An import map resolves the
+  noble packages' imports of each other to their vendored copies. All DOM is built with a small
   helper that only creates text nodes, never HTML strings.
 - **Notifications** don't set `requireInteraction`: macOS Chrome only shows
   those if they're allowed as "alerts".
@@ -692,8 +700,8 @@ deletes resolved ones after `--retention` (7 days).
   once, so nothing gets swept into an approval unseen.
 - **Grants** match the dev box, the scope and the key. They only sign userauth
   or SSHSIG data, never forwarded requests, and never while the page is hidden.
-- **Key material** is wiped after each use: the PRF output, the seed copies, and
-  the PKCS#8 buffer used to import the seed. A grant's keys are wiped once its
+- **Key material** is wiped after each use: the PRF output, the seed copies, the
+  P-384 scalar, and the PKCS#8 buffers used to import keys into WebCrypto. A grant's keys are wiped once its
   last signature is done.
 - **Approvals.** Adding a passkey without a pairing code, adding a passkey's
   missing keys, removing a passkey, and approving a dev box's enrollment first
@@ -702,8 +710,8 @@ deletes resolved ones after `--retention` (7 days).
 ## Threat model
 
 - **Trusted: the backend, including the page code it serves.** Whoever controls
-  the backend can serve a page that copies the key at your next approval. That's
-  the price of deriving an ordinary ed25519 key that GitHub accepts. So the
+  the backend can serve a page that copies the keys at your next approval.
+  That's the price of deriving ordinary keys that GitHub accepts. So the
   backend runs apart from the dev boxes, serves only its own files, and sends a
   strict CSP. A stolen disk or backup of the backend holds no key material.
 - **Browser extensions.** An extension that has access to the backend's site
@@ -790,10 +798,13 @@ Everything outside the Go standard library, by where it runs.
 | Dependency | Used for |
 | --- | --- |
 | `@noble/ed25519` 3.2.0, vendored as `web/vendor/noble-ed25519.js` | always: computing the public key and checking every WebCrypto signature; signing when WebCrypto fails the RFC 8032 vectors |
+| `@noble/curves` 2.4.0, vendored in `web/vendor/@noble/curves/` | P-384: the private scalar from the seed, and the public point |
+| `@noble/hashes` 2.4.0, vendored in `web/vendor/@noble/hashes/` | imported by `@noble/curves` |
 
-It's a single file with no dependencies of its own. It's unmodified from npm, and
-its integrity hash is in `web/vendor/README.md`. Nothing else runs in the page:
-the CSP blocks other origins.
+They're unmodified from npm. Of `@noble/curves` and `@noble/hashes`, only the
+files the page imports, directly or not, are copied. The integrity hashes of the
+packages are in `web/vendor/README.md`. Nothing else runs in the page: the CSP
+blocks other origins.
 
 **phonekey-agent** (dev box):
 

@@ -24,6 +24,14 @@ export function sshString(v) {
   return concat(u32(b.length), b);
 }
 
+// mpint encodes a big-endian unsigned integer as an SSH mpint.
+export function mpint(bytes) {
+  let i = 0;
+  while (i < bytes.length && bytes[i] === 0) i++;
+  const b = bytes.subarray(i);
+  return sshString(b.length && b[0] & 0x80 ? concat(new Uint8Array(1), b) : b);
+}
+
 export function b64(bytes) {
   let s = "";
   for (const c of bytes) s += String.fromCharCode(c);

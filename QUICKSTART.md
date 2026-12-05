@@ -71,7 +71,7 @@ out of "your devices", and allow connections only from your devices.
 3. Tap **Create passkey**. For iCloud Keychain, pick *Passwords* if iOS offers
    1Password first. If you already have a phonekey passkey for this hostname,
    tap **Use an existing passkey** instead.
-4. Copy the `ssh-ed25519` key it shows.
+4. Copy the `ecdsa-sha2-nistp384` key it shows.
 5. Under **Notifications, grants and keys**: **Enable notifications**, then
    **Send test**.
 
@@ -156,13 +156,13 @@ next to the 1Password keys, with the comment `phonekey` and the passkey's
 label:
 
 ```sh
-SSH_AUTH_SOCK=$XDG_RUNTIME_DIR/phonekey-agent.sock ssh-add -L | grep '^ssh-ed25519 .* phonekey iphone$' > ~/.ssh/phonekey.pub
+SSH_AUTH_SOCK=$XDG_RUNTIME_DIR/phonekey-agent.sock ssh-add -L | grep '^ecdsa-sha2-nistp384 .* phonekey iphone$' > ~/.ssh/phonekey.pub
 phonekey-use phone
 ```
 
 ```nu
 # the same in nushell
-with-env { SSH_AUTH_SOCK: $"($env.XDG_RUNTIME_DIR)/phonekey-agent.sock" } { ssh-add -L } | lines | where ($it | str starts-with 'ssh-ed25519 ') and ($it | str ends-with ' phonekey iphone') | save -f ~/.ssh/phonekey.pub
+with-env { SSH_AUTH_SOCK: $"($env.XDG_RUNTIME_DIR)/phonekey-agent.sock" } { ssh-add -L } | lines | where ($it | str starts-with 'ecdsa-sha2-nistp384 ') and ($it | str ends-with ' phonekey iphone') | save -f ~/.ssh/phonekey.pub
 phonekey-use phone
 ```
 
@@ -290,7 +290,9 @@ systemctl --user restart phonekey-agent    # on dev boxes
 ```
 
 The database, the tailnet machine and your passkey stay. No re-pairing is
-needed unless the hostname changes.
+needed unless the hostname changes. When an update adds a key type, the
+passkey's card under **Notifications, grants and keys** offers **Add …**, which
+registers its key of that type with one Face ID.
 
 **Moving the backend to another host.** Copy `/var/lib/phonekeyd/you` over
 (with the service stopped on both sides), and nothing changes: same tailnet

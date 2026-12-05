@@ -153,15 +153,24 @@ func (p *Phone) ProofVia(ctx context.Context, via *Phone) (*protocol.Proof, erro
 	if err := via.do(ctx, http.MethodPost, "/api/web/nonce", struct{}{}, &n); err != nil {
 		return nil, err
 	}
-	proof := &protocol.Proof{Nonce: n.Nonce}
+	keys, err := p.KeyProofs(n.Nonce)
+	if err != nil {
+		return nil, err
+	}
+	return &protocol.Proof{Nonce: n.Nonce, Keys: keys}, nil
+}
+
+// KeyProofs signs a nonce with each of the phone's keys.
+func (p *Phone) KeyProofs(nonce string) ([]protocol.KeyProof, error) {
+	var out []protocol.KeyProof
 	for _, s := range p.Keys {
-		sig, err := s.Sign(rand.Reader, protocol.AuthMessage(n.Nonce))
+		sig, err := s.Sign(rand.Reader, protocol.AuthMessage(nonce))
 		if err != nil {
 			return nil, err
 		}
-		proof.Keys = append(proof.Keys, protocol.KeyProof{PublicKey: keyderive.AuthorizedKey(s.PublicKey()), Signature: sig.Blob})
+		out = append(out, protocol.KeyProof{PublicKey: keyderive.AuthorizedKey(s.PublicKey()), Signature: sig.Blob})
 	}
-	return proof, nil
+	return out, nil
 }
 
 func (p *Phone) Pair(ctx context.Context, code, label string) error {

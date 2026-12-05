@@ -439,8 +439,9 @@ func TestBrowser(t *testing.T) {
 	}
 	removePasskey("virtual authenticator")
 	do(t, browser, chromedp.WaitVisible(chromedp.ID("pair")))
-	if keys, _ := st.Keys(ctx); len(keys) != 1 || keys[0].Label != "accidental two" {
-		t.Fatalf("keys left: %+v", keys)
+	left, _ := st.Keys(ctx)
+	if len(left) != len(keyderive.Types) || slices.ContainsFunc(left, func(k store.Key) bool { return k.Label != "accidental two" }) {
+		t.Fatalf("keys left: %+v", left)
 	}
 	if _, err := extra[1].Pending(ctx); err != nil {
 		t.Fatalf("remaining key's session ended: %v", err)

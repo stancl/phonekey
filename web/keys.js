@@ -6,13 +6,20 @@
 //
 // A type's derive(seed) returns { publicKey, sign, wipe }: the SSH public key
 // blob, sign(data) resolving to the blob of an SSH signature whose format is
-// the type's name, and wipe(), which zeroes the key's secrets so it can't
-// sign afterwards. It copies whatever it keeps of the seed.
+// the type's name, and wipe(), after which it can't sign and the secrets the
+// page holds for it are zeroed. It copies whatever it keeps of the seed.
 
 import * as ed25519 from "./ed25519.js";
+import * as p384 from "./p384.js";
 import { authorizedKey, concat, fingerprint, sshString } from "./sshsig.js";
 
 export const KEY_TYPES = [
+  {
+    name: "ecdsa-sha2-nistp384",
+    info: "phonekey ecdsa-sha2-nistp384 seed v1",
+    seedLength: p384.SEED_LENGTH,
+    derive: p384.fromSeed,
+  },
   {
     name: "ssh-ed25519",
     info: "phonekey ssh-ed25519 seed v1",

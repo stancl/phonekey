@@ -6,9 +6,12 @@
 package keyderive
 
 import (
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/hkdf"
 	"crypto/sha256"
+	"math/big"
 
 	"golang.org/x/crypto/ssh"
 )
@@ -36,6 +39,7 @@ type Type struct {
 // Types lists the key types, most preferred first. Logging in and approving
 // use the first type a passkey has registered.
 var Types = []Type{
+	{Name: ssh.KeyAlgoECDSA384, Info: "phonekey ecdsa-sha2-nistp384 seed v1", SeedSize: 72, signer: p384Signer},
 	{Name: ssh.KeyAlgoED25519, Info: "phonekey ssh-ed25519 seed v1", SeedSize: ed25519.SeedSize, signer: ed25519Signer},
 }
 
@@ -66,6 +70,19 @@ func (t Type) Signer(prf []byte) (ssh.Signer, error) {
 
 func ed25519Signer(seed []byte) (ssh.Signer, error) {
 	return ssh.NewSignerFromKey(ed25519.NewKeyFromSeed(seed))
+}
+
+// p384Signer mirrors noble-curves' randomSecretKey: the private scalar is the
+// big-endian seed mod n-1, plus 1. The 72-byte seed leaves no noticeable bias.
+func p384Signer(seed []byte) (ssh.Signer, error) {
+	n := elliptic.P384().Params().N
+	d := new(big.Int).SetBytes(seed)
+	d.Mod(d, new(big.Int).Sub(n, big.NewInt(1))).Add(d, big.NewInt(1))
+	k, err := ecdsa.ParseRawPrivateKey(elliptic.P384(), d.FillBytes(make([]byte, 48)))
+	if err != nil {
+		return nil, err
+	}
+	return ssh.NewSignerFromKey(k)
 }
 
 // AuthorizedKey formats a public key as an authorized_keys line without a

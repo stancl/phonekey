@@ -2,6 +2,7 @@ package server_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/base64"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,6 +22,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"phonekey/internal/agent"
+	"phonekey/internal/keyderive"
 	"phonekey/internal/protocol"
 	"phonekey/internal/server"
 	"phonekey/internal/sim"
@@ -411,7 +414,7 @@ func TestPushHoldBack(t *testing.T) {
 	waitPushes(3)
 }
 
-func TestRemoveKey(t *testing.T) {
+func TestRemovePasskey(t *testing.T) {
 	pushSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusCreated)
 	}))
@@ -448,16 +451,21 @@ func TestRemoveKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var target protocol.WebKey
+	// Each passkey has a key of every type, and logs in with the most
+	// preferred one.
+	var own, target []protocol.WebKey
 	for _, k := range cfg.Keys {
 		if k.Label == "accidental" {
-			target = k
-		} else if !k.Current {
-			t.Fatalf("own key not marked current: %+v", k)
+			target = append(target, k)
+		} else {
+			own = append(own, k)
 		}
 	}
-	if target.Logins != 1 || target.Notified != 1 || target.Current {
-		t.Fatalf("accidental key usage: %+v", target)
+	if len(own) != len(keyderive.Types) || len(target) != len(keyderive.Types) || !own[0].Current {
+		t.Fatalf("keys: %+v", cfg.Keys)
+	}
+	if target[0].Logins != 1 || target[0].Notified != 1 || target[0].Current {
+		t.Fatalf("accidental passkey usage: %+v", target[0])
 	}
 
 	// The removed key's open event stream must end with its session.
@@ -467,11 +475,13 @@ func TestRemoveKey(t *testing.T) {
 	go func() { streamEnded <- other.Watch(wctx, func([]protocol.WebRequest) error { return nil }) }()
 	time.Sleep(200 * time.Millisecond)
 
-	// A session cookie alone can't remove keys.
-	if err := e.phone.Delete(ctx, fmt.Sprintf("/api/web/keys/%d", target.ID)); err == nil {
+	// A session cookie alone can't remove keys. Any one of a passkey's keys
+	// names the passkey.
+	last := target[len(target)-1]
+	if err := e.phone.Delete(ctx, fmt.Sprintf("/api/web/keys/%d", last.ID)); err == nil {
 		t.Fatal("removed a key without a passkey approval")
 	}
-	if err := e.phone.RemovePasskey(ctx, target.ID); err != nil {
+	if err := e.phone.RemovePasskey(ctx, last.ID); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -499,10 +509,14 @@ func TestRemoveKey(t *testing.T) {
 		t.Fatalf("own session ended: %v", err)
 	}
 
-	// The last key stays.
+	if keys, _ := e.store.Keys(ctx); len(keys) != len(own) {
+		t.Fatalf("keys left: %+v", keys)
+	}
+
+	// The last passkey stays.
 	cfg, _ = e.phone.Config(ctx)
 	if err := e.phone.RemovePasskey(ctx, cfg.Keys[0].ID); err == nil || !strings.Contains(err.Error(), "409") {
-		t.Fatalf("removing the last key: %v", err)
+		t.Fatalf("removing the last passkey: %v", err)
 	}
 }
 
@@ -751,5 +765,68 @@ func TestAddKeys(t *testing.T) {
 	}
 	if keys, _ := e.store.Keys(ctx); len(keys) != len(e.phone.Keys) {
 		t.Fatalf("keys: %+v", keys)
+	}
+
+	// A passkey paired before its most preferred type existed gets a key of
+	// that type, under its label and credential id. It then logs in with it.
+	old := sim.New(e.url, []byte("paired before the newest type..."))
+	all := old.Keys
+	old.Keys = all[1:]
+	code, _ := e.store.NewPairCode(ctx, time.Minute)
+	if err := old.Pair(ctx, code, "old phone"); err != nil {
+		t.Fatal(err)
+	}
+	old.Keys = all
+	if err := old.AddKeys(ctx); err != nil {
+		t.Fatal(err)
+	}
+	added, err := e.store.KeyByPublicKey(ctx, old.PublicKey())
+	if err != nil || added.Label != "old phone" || added.CredentialID != old.CredentialID {
+		t.Fatalf("added key: %+v, %v", added, err)
+	}
+	if err := old.Login(ctx); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _ := old.Config(ctx)
+	for _, k := range cfg.Keys {
+		if k.Current != (k.ID == added.ID) {
+			t.Fatalf("logged in with %+v, not the added key", k)
+		}
+	}
+
+	// Registered keys of two passkeys can't approve together: whose would the
+	// new keys be?
+	mixed, err := old.Proof(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	theirs, err := e.phone.KeyProofs(mixed.Nonce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mixed.Keys = []protocol.KeyProof{mixed.Keys[0], theirs[1]}
+	if err := old.Post(ctx, "/api/web/keys", mixed, nil); err == nil || !strings.Contains(err.Error(), "more than one passkey") {
+		t.Fatalf("keys of two passkeys: %v", err)
+	}
+}
+
+// The import map is the page's only inline script; the CSP allows it by hash,
+// which has to change with it.
+func TestCSPAllowsImportMap(t *testing.T) {
+	e := setup(t, server.Config{})
+	resp, err := http.Get(e.url + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	page, _ := io.ReadAll(resp.Body)
+	m := regexp.MustCompile(`(?s)<script type="importmap">(.*?)</script>`).FindSubmatch(page)
+	if m == nil {
+		t.Fatal("no import map in the page")
+	}
+	sum := sha256.Sum256(m[1])
+	want := "'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'"
+	if csp := resp.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "script-src 'self' "+want+";") {
+		t.Fatalf("CSP %q doesn't allow the import map, %s", csp, want)
 	}
 }

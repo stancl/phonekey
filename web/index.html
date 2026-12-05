@@ -11,6 +11,8 @@
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/icon-192.png">
   <link rel="stylesheet" href="/style.css">
+  <!-- Resolves the vendored noble packages' imports of each other. Its hash is in the CSP. -->
+  <script type="importmap">{"imports": {"@noble/curves/": "/vendor/@noble/curves/", "@noble/hashes/": "/vendor/@noble/hashes/"}}</script>
   <script type="module" src="/app.js"></script>
 </head>
 <body>
@@ -126,7 +128,7 @@
           <option value="noble">noble-ed25519 (vendored)</option>
         </select></label>
         <div class="row">
-          <button id="diag-derive" class="secondary">Derive key</button>
+          <button id="diag-derive" class="secondary">Derive keys</button>
           <button id="diag-sign" class="secondary">Sign test message</button>
         </div>
         <pre id="diag-out" class="key" hidden></pre>

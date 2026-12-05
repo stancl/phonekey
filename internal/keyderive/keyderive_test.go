@@ -12,7 +12,8 @@ import (
 func TestSeedsAreStable(t *testing.T) {
 	prf := bytes.Repeat([]byte{0x42}, 32)
 	want := map[string]string{
-		"ssh-ed25519": "37df986c47af038c0602b7f9c4418a0f752c9fa52ea4691026f4a1b0e3a73451",
+		"ecdsa-sha2-nistp384": "166f7a16bb2675cd6b1cd85533ef021fb567d20e2bfdf8f880221191db055612530e856715c82886b9414aee15ee27d8c2db1736b6e62c6123865d82e3ffd4cba6ec6815b14c0468",
+		"ssh-ed25519":         "37df986c47af038c0602b7f9c4418a0f752c9fa52ea4691026f4a1b0e3a73451",
 	}
 	for _, typ := range Types {
 		if got := hex.EncodeToString(typ.Seed(prf)); got != want[typ.Name] {
