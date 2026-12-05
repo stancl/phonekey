@@ -174,6 +174,30 @@ func (s *Store) AddKey(ctx context.Context, publicKey, fingerprint, label, crede
 	return id, err
 }
 
+// AddPasskeyKeys registers more keys of the passkey that the registered key
+// owner belongs to, under its label and credential id. Only the PublicKey
+// and Fingerprint of keys are used. It returns ErrNotFound if owner is no
+// longer registered.
+func (s *Store) AddPasskeyKeys(ctx context.Context, owner string, keys []Key) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	o, err := scanKey(tx.QueryRowContext(ctx, `SELECT `+keyCols+` FROM keys WHERE public_key = ?`, owner))
+	if err != nil {
+		return err
+	}
+	for _, k := range keys {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO keys(public_key, fingerprint, label, credential_id, created_at)
+			VALUES(?, ?, ?, ?, ?) ON CONFLICT(public_key) DO NOTHING`,
+			k.PublicKey, k.Fingerprint, o.Label, o.CredentialID, now()); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 const keyCols = `id, public_key, fingerprint, label, credential_id, created_at`
 
 func scanKey(row interface{ Scan(...any) error }) (*Key, error) {

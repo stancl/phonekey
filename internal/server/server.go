@@ -850,11 +850,11 @@ func (s *Server) addKeys(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var owner *store.Key
-	var added []ssh.PublicKey
+	var added []store.Key
 	for _, k := range keys {
 		row, err := s.store.KeyByPublicKey(r.Context(), normalizeKey(k))
 		if errors.Is(err, store.ErrNotFound) {
-			added = append(added, k)
+			added = append(added, store.Key{PublicKey: normalizeKey(k), Fingerprint: ssh.FingerprintSHA256(k)})
 			continue
 		} else if err != nil {
 			s.fail(w, r, err)
@@ -870,12 +870,18 @@ func (s *Server) addKeys(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, errorf(http.StatusForbidden, "none of these keys is registered"))
 		return
 	}
+	// The store checks again that the passkey is still registered, in case
+	// it was removed since.
+	err = s.store.AddPasskeyKeys(r.Context(), owner.PublicKey, added)
+	if errors.Is(err, store.ErrNotFound) {
+		s.fail(w, r, errorf(http.StatusForbidden, "this passkey was removed"))
+		return
+	} else if err != nil {
+		s.fail(w, r, err)
+		return
+	}
 	for _, k := range added {
-		if _, err := s.store.AddKey(r.Context(), normalizeKey(k), ssh.FingerprintSHA256(k), owner.Label, owner.CredentialID); err != nil {
-			s.fail(w, r, err)
-			return
-		}
-		s.log.Info("key added", "fingerprint", ssh.FingerprintSHA256(k), "type", k.Type(), "label", owner.Label)
+		s.log.Info("key added", "fingerprint", k.Fingerprint, "label", owner.Label)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
