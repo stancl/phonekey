@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -454,11 +455,13 @@ func TestPairAgain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg, _ := other.Config(ctx)
-	for _, k := range cfg.Keys {
-		if k.Current != (k.ID == own.ID) {
-			t.Fatalf("key %d (%s) has current=%v; logged in with key %d expected", k.ID, k.Label, k.Current, own.ID)
-		}
+	cfg, err := other.Config(ctx)
+	if err != nil || !cfg.LoggedIn {
+		t.Fatalf("not logged in after pairing again: %v", err)
+	}
+	current := slices.IndexFunc(cfg.Keys, func(k protocol.WebKey) bool { return k.Current })
+	if current < 0 || cfg.Keys[current].ID != own.ID {
+		t.Fatalf("logged in with keys[%d] of %d, not key %d", current, len(cfg.Keys), own.ID)
 	}
 }
 
