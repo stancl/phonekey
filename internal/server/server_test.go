@@ -414,6 +414,32 @@ func TestPushHoldBack(t *testing.T) {
 	waitPushes(3)
 }
 
+// Pairing a passkey again logs in with its own key. It once logged in with
+// whichever key was inserted last.
+func TestPairAgain(t *testing.T) {
+	e := setup(t, server.Config{})
+	ctx := context.Background()
+	code, _ := e.store.NewPairCode(ctx, time.Minute)
+	other := sim.New(e.url, []byte("another passkey's prf output!!!!"))
+	if err := other.Pair(ctx, code, "second"); err != nil {
+		t.Fatal(err)
+	}
+	code, _ = e.store.NewPairCode(ctx, time.Minute)
+	if err := other.Pair(ctx, code, "second"); err != nil {
+		t.Fatal(err)
+	}
+	own, err := e.store.KeyByPublicKey(ctx, other.PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, _ := other.Config(ctx)
+	for _, k := range cfg.Keys {
+		if k.Current != (k.ID == own.ID) {
+			t.Fatalf("key %d (%s) has current=%v; logged in with key %d expected", k.ID, k.Label, k.Current, own.ID)
+		}
+	}
+}
+
 func TestRemovePasskey(t *testing.T) {
 	pushSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusCreated)

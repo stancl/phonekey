@@ -165,21 +165,13 @@ func (s *Store) SetSetting(ctx context.Context, key, value string) error {
 type Key = protocol.WebKey
 
 func (s *Store) AddKey(ctx context.Context, publicKey, fingerprint, label, credentialID string) (int64, error) {
-	res, err := s.db.ExecContext(ctx, `INSERT INTO keys(public_key, fingerprint, label, credential_id, created_at)
+	var id int64
+	err := s.db.QueryRowContext(ctx, `INSERT INTO keys(public_key, fingerprint, label, credential_id, created_at)
 		VALUES(?, ?, ?, ?, ?)
-		ON CONFLICT(public_key) DO UPDATE SET label = excluded.label, credential_id = excluded.credential_id`,
-		publicKey, fingerprint, label, credentialID, now())
-	if err != nil {
-		return 0, err
-	}
-	if id, err := res.LastInsertId(); err == nil && id != 0 {
-		return id, nil
-	}
-	k, err := s.KeyByPublicKey(ctx, publicKey)
-	if err != nil {
-		return 0, err
-	}
-	return k.ID, nil
+		ON CONFLICT(public_key) DO UPDATE SET label = excluded.label, credential_id = excluded.credential_id
+		RETURNING id`,
+		publicKey, fingerprint, label, credentialID, now()).Scan(&id)
+	return id, err
 }
 
 const keyCols = `id, public_key, fingerprint, label, credential_id, created_at`
