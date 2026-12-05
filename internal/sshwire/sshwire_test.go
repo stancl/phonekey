@@ -58,7 +58,7 @@ func TestParseSSHSig(t *testing.T) {
 	if d.Kind != KindSSHSig || d.Namespace != "git" || d.HashAlgorithm != "sha512" || len(d.Hash) != 128 {
 		t.Fatalf("unexpected details %+v", d)
 	}
-	if Parse([]byte("phonekey-auth-v1\nnonce")).Kind != KindUnknown {
+	if Parse([]byte("phonekey-auth-v2\nlogin\nnonce\nssh-ed25519 AAAA")).Kind != KindUnknown {
 		t.Fatal("login message classified as signable")
 	}
 }

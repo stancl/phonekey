@@ -153,11 +153,14 @@ async function unlock(allow = passkeys().map((p) => p.credentialId).filter(Boole
   return deriveKeys(prf);
 }
 
-// proof signs a fresh nonce with all of a keyring's keys. The server logs in
-// with it, takes it as approval, or registers keys from it.
-async function proof(keyring) {
+// proof signs a fresh nonce with all of a keyring's keys, for one purpose
+// (protocol.go has the list). The server logs in with it, takes it as
+// approval, or registers keys from it. Each key signs the purpose, the nonce
+// and all of the keys, so the proof is good for nothing else.
+async function proof(keyring, purpose) {
   const { nonce } = await api("POST", "/api/web/nonce", {});
-  const message = enc.encode("phonekey-auth-v1\n" + nonce);
+  const authorized = keyring.keys.map((k) => k.authorized);
+  const message = enc.encode(["phonekey-auth-v2", purpose, nonce, ...authorized].join("\n"));
   const keys = [];
   for (const k of keyring.keys) keys.push({ public_key: k.authorized, signature: btoaBytes(await k.sign(message)) });
   return { nonce, keys };
@@ -165,10 +168,10 @@ async function proof(keyring) {
 
 // approval proves, with one Face ID, that a registered passkey is at hand,
 // which the server requires for changing the passkeys or dev boxes.
-async function approval() {
+async function approval(purpose) {
   const keyring = await unlock();
   try {
-    return await proof(keyring);
+    return await proof(keyring, purpose);
   } finally {
     keyring.wipe();
   }
@@ -186,12 +189,13 @@ async function pair(create) {
   const code = $("pair-code").value.trim();
   const label = $("pair-label").value.trim() || "passkey";
   if (!code && !state.config.logged_in) throw new Error("Enter the pairing code from `phonekeyd pair-code`.");
-  // Without a code, a passkey that's already registered approves the new one.
-  const approved = code ? null : await approval();
   const { prf, credentialId } = create ? await createPRF(label) : await getPRF();
   const keyring = await deriveKeys(prf);
   try {
-    await api("POST", "/api/web/pair", { code, label, credential_id: credentialId, approval: approved, ...(await proof(keyring)) });
+    const p = await proof(keyring, "pair");
+    // Without a code, a passkey that's already registered approves the new one.
+    const approved = code ? null : await approval(`approve pairing ${p.nonce}`);
+    await api("POST", "/api/web/pair", { code, label, credential_id: credentialId, approval: approved, ...p });
   } finally {
     keyring.wipe();
   }
@@ -206,7 +210,7 @@ async function pair(create) {
 async function login() {
   const keyring = await unlock();
   try {
-    await api("POST", "/api/web/login", await proof(keyring));
+    await api("POST", "/api/web/login", await proof(keyring, "login"));
   } finally {
     keyring.wipe();
   }
@@ -219,7 +223,7 @@ async function login() {
 async function addKeys(p) {
   const keyring = await unlock([p.credentialId]);
   try {
-    await api("POST", "/api/web/keys", await proof(keyring));
+    await api("POST", "/api/web/keys", await proof(keyring, "add keys"));
   } finally {
     keyring.wipe();
   }
@@ -272,7 +276,7 @@ async function approve(withGrant) {
 }
 
 async function approveEnrollment(e) {
-  await api("POST", `/api/web/enrollments/${e.id}/approve`, { approval: await approval() });
+  await api("POST", `/api/web/enrollments/${e.id}/approve`, { approval: await approval(`approve enrollment ${e.id}`) });
 }
 
 async function denyEnrollment(e) {
@@ -749,7 +753,8 @@ async function removePasskey(p) {
   lines.push("", "The passkey itself stays in your password manager, and its keys on GitHub if you added them there.");
   lines.push("", "You'll confirm with a passkey.");
   if (!confirm(lines.join("\n"))) return;
-  await api("DELETE", `/api/web/keys/${encodeURIComponent(p.keys[0].fingerprint)}`, { approval: await approval() });
+  const fingerprint = p.keys[0].fingerprint;
+  await api("DELETE", `/api/web/keys/${encodeURIComponent(fingerprint)}`, { approval: await approval(`remove passkey ${fingerprint}`) });
   await loadConfig();
   if (!state.config.logged_in) {
     state.events?.close();

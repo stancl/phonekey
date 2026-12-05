@@ -5,6 +5,7 @@ package e2e
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"fmt"
 	"net"
 	"net/http"
@@ -84,7 +85,7 @@ func TestBrowser(t *testing.T) {
 	}
 	browser, cancel = context.WithTimeout(browser, 90*time.Second)
 	defer cancel()
-	if _, err := chromedp.Call(browser, webauthn.AddVirtualAuthenticator, webauthn.AddVirtualAuthenticatorParams{
+	authenticator, err := chromedp.Call(browser, webauthn.AddVirtualAuthenticator, webauthn.AddVirtualAuthenticatorParams{
 		Options: &webauthn.VirtualAuthenticatorOptions{
 			Protocol:                    webauthn.AuthenticatorProtocolCtap2,
 			Ctap2version:                webauthn.Ctap2versionCtap21,
@@ -95,7 +96,8 @@ func TestBrowser(t *testing.T) {
 			HasPrf:                      true,
 			AutomaticPresenceSimulation: true,
 		},
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
 	do(t, browser,
@@ -153,6 +155,48 @@ func TestBrowser(t *testing.T) {
 	pk, _, _, _, err := ssh.ParseAuthorizedKey([]byte(keys[0].PublicKey))
 	if err != nil {
 		t.Fatal(err)
+	}
+
+	// Another passkey, added while logged in: it signs, the registered one
+	// approves, and the page logs in with it. Removing it (here and from the
+	// authenticator) logs the page out, and the first passkey logs in again.
+	do(t, browser,
+		chromedp.Evaluate[chromedp.Void](`document.getElementById('setup-details').open = true`),
+		chromedp.Click(chromedp.ID("add-key")),
+		chromedp.WaitVisible(chromedp.ID("pair")),
+		chromedp.SetValue(chromedp.ID("pair-label"), "second passkey"),
+		chromedp.Click(chromedp.ID("pair-create")),
+	)
+	if err := chromedp.Do(browser, chromedp.WaitVisible(chromedp.ID("paired-key"))); err != nil {
+		t.Fatalf("adding a passkey: %v (page error: %s)", err, pageError(browser))
+	}
+	do(t, browser, chromedp.Click(chromedp.ID("paired-key-done")), chromedp.WaitVisible(chromedp.ID("requests")))
+	added, _ := st.Keys(ctx)
+	if len(added) != 2*len(keyderive.Types) {
+		t.Fatalf("keys after adding a passkey: %+v", added)
+	}
+	if status := text(t, browser, "status"); status != "logged in with second passkey" {
+		t.Fatalf("status %q", status)
+	}
+	do(t, browser,
+		chromedp.Evaluate[chromedp.Void](`window.confirm = () => true`),
+		chromedp.Evaluate[chromedp.Void](`[...document.querySelectorAll('#keys li')].find((li) => li.textContent.includes('second passkey')).querySelector('button').click()`),
+	)
+	if err := chromedp.Do(browser, chromedp.WaitVisible(chromedp.ID("pair"))); err != nil {
+		t.Fatalf("removing the added passkey: %v (page error: %s)", err, pageError(browser))
+	}
+	credentialID, err := base64.RawURLEncoding.DecodeString(added[len(added)-1].CredentialID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := chromedp.Call(browser, webauthn.RemoveCredential, webauthn.RemoveCredentialParams{
+		AuthenticatorID: authenticator.AuthenticatorID, CredentialID: credentialID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	do(t, browser, chromedp.Click(chromedp.ID("login")), chromedp.WaitVisible(chromedp.ID("requests")))
+	if left, _ := st.Keys(ctx); len(left) != len(keyderive.Types) || left[0].PublicKey != keys[0].PublicKey {
+		t.Fatalf("keys after removing the added passkey: %+v", left)
 	}
 	// The dev box enrolls itself: the page shows the code it got, and
 	// approving takes the passkey.

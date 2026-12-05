@@ -622,13 +622,16 @@ deletes resolved ones after `--retention` (7 days).
 
   All paths are under `/api/web/`.
 - **Logging in.** The page asks for a nonce, and every key it derives from the
-  passkey signs `phonekey-auth-v1\n<nonce>`. phonekeyd checks the signatures,
-  logs in with the passkey's most preferred registered key, and sets a 30-day
-  `HttpOnly`, `SameSite=Strict` cookie. Listing requests therefore needs no
-  Face ID; signing always does.
+  passkey signs `phonekey-auth-v2`, the purpose (`login`), the nonce and all
+  of those keys, one per line. phonekeyd checks the signatures, logs in with
+  the passkey's most preferred registered key, and sets a 30-day `HttpOnly`,
+  `SameSite=Strict` cookie. Listing requests therefore needs no Face ID;
+  signing always does. Since the purpose and keys are signed, a proof can't
+  be used for anything else, or carry keys that didn't sign along.
 - **Pairing** registers a new passkey's keys. It needs a one-time code from
   `pair-code`, or an existing session plus an *approval*: the same signatures
-  over a fresh nonce, with at least one registered key among them. Removing a
+  over a fresh nonce, with at least one registered key among them, for a
+  purpose naming what they approve (here, the new keys' nonce). Removing a
   passkey and approving a dev box's enrollment need an approval too, and
   adding a passkey's missing keys needs one from that passkey. A session
   cookie on its own can read and deny requests and enrollments and remove dev

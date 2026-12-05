@@ -178,7 +178,7 @@ func TestCreateValidation(t *testing.T) {
 	other := sim.New(e.url, []byte("another passkey's prf output!!!!"))
 	cases := map[string]protocol.CreateRequest{
 		"unregistered key": {PublicKey: other.PublicKey(), Data: sshsigBlob("x")},
-		"unknown data":     {PublicKey: e.phone.PublicKey(), Data: []byte("phonekey-auth-v1\nabc")},
+		"unknown data":     {PublicKey: e.phone.PublicKey(), Data: []byte("phonekey-auth-v2\nlogin\nabc\nssh-ed25519 AAAA")},
 		"bad key":          {PublicKey: "ssh-ed25519 nope", Data: sshsigBlob("x")},
 	}
 	for name, req := range cases {
@@ -216,7 +216,7 @@ func TestWebAuth(t *testing.T) {
 		t.Fatal(err)
 	}
 	newKey := sim.New(e.url, []byte("added while logged in, approved."))
-	proof, err := newKey.ProofVia(ctx, other)
+	proof, err := newKey.ProofVia(ctx, other, protocol.PurposePair)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,11 +225,23 @@ func TestWebAuth(t *testing.T) {
 	}, nil); err == nil || !strings.Contains(err.Error(), "403") {
 		t.Fatalf("pairing without approval: %v", err)
 	}
-	approval, err := other.Proof(ctx)
+	// An approval names the pairing it approves.
+	if proof, err = newKey.ProofVia(ctx, other, protocol.PurposePair); err != nil {
+		t.Fatal(err)
+	}
+	approval, err := other.Proof(ctx, protocol.PurposeApprovePairing("another pairing's nonce"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if proof, err = newKey.ProofVia(ctx, other); err != nil {
+	if err := other.Post(ctx, "/api/web/pair", protocol.PairRequest{
+		Label: "misapproved", CredentialID: newKey.CredentialID, Proof: *proof, Approval: approval,
+	}, nil); err == nil || !strings.Contains(err.Error(), "401") {
+		t.Fatalf("pairing approved for another one: %v", err)
+	}
+	if proof, err = newKey.ProofVia(ctx, other, protocol.PurposePair); err != nil {
+		t.Fatal(err)
+	}
+	if approval, err = other.Proof(ctx, protocol.PurposeApprovePairing(proof.Nonce)); err != nil {
 		t.Fatal(err)
 	}
 	if err := other.Post(ctx, "/api/web/pair", protocol.PairRequest{
@@ -502,11 +514,21 @@ func TestRemovePasskey(t *testing.T) {
 	go func() { streamEnded <- other.Watch(wctx, func([]protocol.WebRequest) error { return nil }) }()
 	time.Sleep(200 * time.Millisecond)
 
-	// A session cookie alone can't remove keys. Any one of a passkey's keys
-	// names the passkey.
+	// A session cookie alone can't remove keys, nor can an approval made for
+	// something else. Any one of a passkey's keys names the passkey.
 	last := target[len(target)-1]
-	if err := e.phone.Delete(ctx, "/api/web/keys/"+url.PathEscape(last.Fingerprint)); err == nil {
+	path := "/api/web/keys/" + url.PathEscape(last.Fingerprint)
+	if err := e.phone.Delete(ctx, path, nil); err == nil {
 		t.Fatal("removed a key without a passkey approval")
+	}
+	for _, purpose := range []string{protocol.PurposeLogin, protocol.PurposeRemovePasskey(own[0].Fingerprint)} {
+		a, err := e.phone.Proof(ctx, purpose)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := e.phone.Delete(ctx, path, protocol.Approved{Approval: a}); err == nil || !strings.Contains(err.Error(), "401") {
+			t.Fatalf("removed a key with a proof for %q: %v", purpose, err)
+		}
 	}
 	if err := e.phone.RemovePasskey(ctx, last.Fingerprint); err != nil {
 		t.Fatal(err)
@@ -787,7 +809,7 @@ func TestRemoveDevbox(t *testing.T) {
 	}
 
 	// Removing it revokes its token and takes its pending request along.
-	if err := e.phone.Delete(ctx, fmt.Sprintf("/api/web/devboxes/%d", boxes[0].ID)); err != nil {
+	if err := e.phone.Delete(ctx, fmt.Sprintf("/api/web/devboxes/%d", boxes[0].ID), nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := e.backend.Keys(ctx); err == nil || !strings.Contains(err.Error(), "unknown dev box token") {
@@ -802,7 +824,7 @@ func TestRemoveDevbox(t *testing.T) {
 	if boxes, _ := e.phone.Devboxes(ctx); len(boxes) != 0 {
 		t.Fatalf("dev boxes after removal: %+v", boxes)
 	}
-	if err := e.phone.Delete(ctx, fmt.Sprintf("/api/web/devboxes/%d", boxes[0].ID)); err == nil || !strings.Contains(err.Error(), "404") {
+	if err := e.phone.Delete(ctx, fmt.Sprintf("/api/web/devboxes/%d", boxes[0].ID), nil); err == nil || !strings.Contains(err.Error(), "404") {
 		t.Fatalf("removing it twice: %v", err)
 	}
 }
@@ -815,7 +837,7 @@ func TestAddKeys(t *testing.T) {
 	}
 	// Keys no registered key vouches for aren't added.
 	stranger := sim.New(e.url, []byte("a passkey that was never paired.."))
-	proof, err := stranger.ProofVia(ctx, e.phone)
+	proof, err := stranger.ProofVia(ctx, e.phone, protocol.PurposeAddKeys)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -857,17 +879,41 @@ func TestAddKeys(t *testing.T) {
 		}
 	}
 
+	// A registered key's signature vouches only for the keys it signed along
+	// with.
+	vouched, err := e.phone.Proof(ctx, protocol.PurposeAddKeys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := []string{keyderive.AuthorizedKey(stranger.Keys[0].PublicKey())}
+	for _, k := range vouched.Keys[1:] {
+		keys = append(keys, k.PublicKey)
+	}
+	sig, err := stranger.Sign(keys[0], protocol.AuthMessage(protocol.PurposeAddKeys, vouched.Nonce, keys))
+	if err != nil {
+		t.Fatal(err)
+	}
+	vouched.Keys[0] = protocol.KeyProof{PublicKey: keys[0], Signature: sig}
+	if err := e.phone.Post(ctx, "/api/web/keys", vouched, nil); err == nil || !strings.Contains(err.Error(), "401") {
+		t.Fatalf("adding a key the registered ones didn't sign along with: %v", err)
+	}
+
 	// Registered keys of two passkeys can't approve together: whose would the
 	// new keys be?
-	mixed, err := old.Proof(ctx)
-	if err != nil {
+	var n protocol.NonceResponse
+	if err := old.Post(ctx, "/api/web/nonce", struct{}{}, &n); err != nil {
 		t.Fatal(err)
 	}
-	theirs, err := e.phone.KeyProofs(mixed.Nonce)
-	if err != nil {
-		t.Fatal(err)
+	keys = []string{keyderive.AuthorizedKey(old.Keys[0].PublicKey()), keyderive.AuthorizedKey(e.phone.Keys[1].PublicKey())}
+	message := protocol.AuthMessage(protocol.PurposeAddKeys, n.Nonce, keys)
+	mixed := &protocol.Proof{Nonce: n.Nonce}
+	for i, p := range []*sim.Phone{old, e.phone} {
+		sig, err := p.Sign(keys[i], message)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mixed.Keys = append(mixed.Keys, protocol.KeyProof{PublicKey: keys[i], Signature: sig})
 	}
-	mixed.Keys = []protocol.KeyProof{mixed.Keys[0], theirs[1]}
 	if err := old.Post(ctx, "/api/web/keys", mixed, nil); err == nil || !strings.Contains(err.Error(), "more than one passkey") {
 		t.Fatalf("keys of two passkeys: %v", err)
 	}

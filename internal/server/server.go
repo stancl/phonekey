@@ -687,13 +687,15 @@ func (s *Server) nonce(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, protocol.NonceResponse{Nonce: n})
 }
 
-// checkProof verifies a proof's signatures and uses up its nonce. It returns
-// the proof's keys, at most one of each type, most preferred type first.
-func (s *Server) checkProof(r *http.Request, p *protocol.Proof) ([]ssh.PublicKey, error) {
+// checkProof verifies a proof's signatures for the given purpose and uses up
+// its nonce. It returns the proof's keys, at most one of each type, most
+// preferred type first.
+func (s *Server) checkProof(r *http.Request, p *protocol.Proof, purpose string) ([]ssh.PublicKey, error) {
 	if p == nil || len(p.Keys) == 0 {
 		return nil, errorf(http.StatusBadRequest, "no keys signed the nonce")
 	}
 	var keys []ssh.PublicKey
+	var authorized []string
 	for _, kp := range p.Keys {
 		k, err := parseKey(kp.PublicKey)
 		if err != nil {
@@ -702,10 +704,14 @@ func (s *Server) checkProof(r *http.Request, p *protocol.Proof) ([]ssh.PublicKey
 		if slices.ContainsFunc(keys, func(o ssh.PublicKey) bool { return o.Type() == k.Type() }) {
 			return nil, errorf(http.StatusBadRequest, "more than one %s key", k.Type())
 		}
-		if !verify(k, protocol.AuthMessage(p.Nonce), kp.Signature) {
+		keys = append(keys, k)
+		authorized = append(authorized, normalizeKey(k))
+	}
+	message := protocol.AuthMessage(purpose, p.Nonce, authorized)
+	for i, k := range keys {
+		if !verify(k, message, p.Keys[i].Signature) {
 			return nil, errorf(http.StatusUnauthorized, "signature by %s does not verify", ssh.FingerprintSHA256(k))
 		}
-		keys = append(keys, k)
 	}
 	ok, err := s.store.ConsumeNonce(r.Context(), p.Nonce)
 	if err != nil {
@@ -736,11 +742,11 @@ func (s *Server) registered(ctx context.Context, keys []ssh.PublicKey) ([]store.
 // checkApproval requires a fresh proof from a registered passkey, so a
 // session cookie alone can't change which keys or dev boxes are registered.
 // It returns the passkey's registered keys among the proof's.
-func (s *Server) checkApproval(r *http.Request, a *protocol.Proof) ([]store.Key, error) {
+func (s *Server) checkApproval(r *http.Request, a *protocol.Proof, purpose string) ([]store.Key, error) {
 	if a == nil {
 		return nil, errorf(http.StatusForbidden, "this needs approval with a registered passkey")
 	}
-	keys, err := s.checkProof(r, a)
+	keys, err := s.checkProof(r, a, purpose)
 	if err != nil {
 		return nil, err
 	}
@@ -760,7 +766,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	keys, err := s.checkProof(r, &req)
+	keys, err := s.checkProof(r, &req, protocol.PurposeLogin)
 	if err != nil {
 		s.fail(w, r, err)
 		return
@@ -791,7 +797,7 @@ func (s *Server) pair(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, errorf(http.StatusBadRequest, "missing credential id"))
 		return
 	}
-	keys, err := s.checkProof(r, &req.Proof)
+	keys, err := s.checkProof(r, &req.Proof, protocol.PurposePair)
 	if err != nil {
 		s.fail(w, r, err)
 		return
@@ -799,7 +805,7 @@ func (s *Server) pair(w http.ResponseWriter, r *http.Request) {
 	// A one-time code from `phonekeyd pair-code`, or a logged-in session
 	// approved with a registered passkey (e.g. adding a second provider).
 	if _, loggedIn := s.sessionKeyID(r); loggedIn && req.Code == "" {
-		if _, err := s.checkApproval(r, req.Approval); err != nil {
+		if _, err := s.checkApproval(r, req.Approval, protocol.PurposeApprovePairing(req.Nonce)); err != nil {
 			s.fail(w, r, err)
 			return
 		}
@@ -844,7 +850,7 @@ func (s *Server) addKeys(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	keys, err := s.checkProof(r, &req)
+	keys, err := s.checkProof(r, &req, protocol.PurposeAddKeys)
 	if err != nil {
 		s.fail(w, r, err)
 		return
@@ -896,11 +902,12 @@ func (s *Server) removePasskey(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	if _, err := s.checkApproval(r, req.Approval); err != nil {
+	fingerprint := r.PathValue("fingerprint")
+	if _, err := s.checkApproval(r, req.Approval, protocol.PurposeRemovePasskey(fingerprint)); err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	removed, err := s.store.RemovePasskey(r.Context(), r.PathValue("fingerprint"))
+	removed, err := s.store.RemovePasskey(r.Context(), fingerprint)
 	if errors.Is(err, store.ErrLastPasskey) {
 		s.fail(w, r, errorf(http.StatusConflict, "%v", err))
 		return
@@ -996,7 +1003,7 @@ func (s *Server) approveEnrollment(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	if _, err := s.checkApproval(r, req.Approval); err != nil {
+	if _, err := s.checkApproval(r, req.Approval, protocol.PurposeApproveEnrollment(r.PathValue("id"))); err != nil {
 		s.fail(w, r, err)
 		return
 	}

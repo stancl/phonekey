@@ -88,8 +88,8 @@ func (p *Phone) Post(ctx context.Context, path string, body, out any) error {
 }
 
 // Delete sends an authenticated DELETE to the web API.
-func (p *Phone) Delete(ctx context.Context, path string) error {
-	return p.do(ctx, http.MethodDelete, path, nil, nil)
+func (p *Phone) Delete(ctx context.Context, path string, body any) error {
+	return p.do(ctx, http.MethodDelete, path, body, nil)
 }
 
 // Config returns the web config as this phone's session sees it.
@@ -142,40 +142,36 @@ func (p *Phone) send(ctx context.Context, method, path string, body any) (*http.
 	return resp, nil
 }
 
-// Proof signs a fresh nonce with all of the phone's keys.
-func (p *Phone) Proof(ctx context.Context) (*protocol.Proof, error) {
-	return p.ProofVia(ctx, p)
+// Proof signs a fresh nonce with all of the phone's keys, for purpose.
+func (p *Phone) Proof(ctx context.Context, purpose string) (*protocol.Proof, error) {
+	return p.ProofVia(ctx, p, purpose)
 }
 
 // ProofVia is Proof with the nonce fetched through via's session, for
 // building web API requests by hand in tests.
-func (p *Phone) ProofVia(ctx context.Context, via *Phone) (*protocol.Proof, error) {
+func (p *Phone) ProofVia(ctx context.Context, via *Phone, purpose string) (*protocol.Proof, error) {
 	var n protocol.NonceResponse
 	if err := via.do(ctx, http.MethodPost, "/api/web/nonce", struct{}{}, &n); err != nil {
 		return nil, err
 	}
-	keys, err := p.KeyProofs(n.Nonce)
-	if err != nil {
-		return nil, err
-	}
-	return &protocol.Proof{Nonce: n.Nonce, Keys: keys}, nil
-}
-
-// KeyProofs signs a nonce with each of the phone's keys.
-func (p *Phone) KeyProofs(nonce string) ([]protocol.KeyProof, error) {
-	var out []protocol.KeyProof
+	var keys []string
 	for _, s := range p.Keys {
-		sig, err := s.Sign(rand.Reader, protocol.AuthMessage(nonce))
+		keys = append(keys, keyderive.AuthorizedKey(s.PublicKey()))
+	}
+	proof := &protocol.Proof{Nonce: n.Nonce}
+	message := protocol.AuthMessage(purpose, n.Nonce, keys)
+	for _, k := range keys {
+		sig, err := p.Sign(k, message)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, protocol.KeyProof{PublicKey: keyderive.AuthorizedKey(s.PublicKey()), Signature: sig.Blob})
+		proof.Keys = append(proof.Keys, protocol.KeyProof{PublicKey: k, Signature: sig})
 	}
-	return out, nil
+	return proof, nil
 }
 
 func (p *Phone) Pair(ctx context.Context, code, label string) error {
-	proof, err := p.Proof(ctx)
+	proof, err := p.Proof(ctx, protocol.PurposePair)
 	if err != nil {
 		return err
 	}
@@ -186,7 +182,7 @@ func (p *Phone) Pair(ctx context.Context, code, label string) error {
 
 // AddKeys registers the phone's keys that aren't registered yet.
 func (p *Phone) AddKeys(ctx context.Context) error {
-	proof, err := p.Proof(ctx)
+	proof, err := p.Proof(ctx, protocol.PurposeAddKeys)
 	if err != nil {
 		return err
 	}
@@ -196,7 +192,7 @@ func (p *Phone) AddKeys(ctx context.Context) error {
 // RemovePasskey removes a registered passkey, given the fingerprint of one
 // of its keys, approved with this phone's keys.
 func (p *Phone) RemovePasskey(ctx context.Context, fingerprint string) error {
-	a, err := p.Proof(ctx)
+	a, err := p.Proof(ctx, protocol.PurposeRemovePasskey(fingerprint))
 	if err != nil {
 		return err
 	}
@@ -204,7 +200,7 @@ func (p *Phone) RemovePasskey(ctx context.Context, fingerprint string) error {
 }
 
 func (p *Phone) Login(ctx context.Context) error {
-	proof, err := p.Proof(ctx)
+	proof, err := p.Proof(ctx, protocol.PurposeLogin)
 	if err != nil {
 		return err
 	}
@@ -249,7 +245,7 @@ func (p *Phone) Enrollments(ctx context.Context) ([]protocol.WebEnrollment, erro
 
 // ApproveEnrollment registers a dev box, approved with this phone's keys.
 func (p *Phone) ApproveEnrollment(ctx context.Context, id string) error {
-	a, err := p.Proof(ctx)
+	a, err := p.Proof(ctx, protocol.PurposeApproveEnrollment(id))
 	if err != nil {
 		return err
 	}

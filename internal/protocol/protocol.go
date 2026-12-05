@@ -159,19 +159,37 @@ func CleanLabel(s string) string {
 	return strings.Join(strings.Fields(s), " ")
 }
 
-// AuthMessage is what the page signs with the derived keys to log in or to
-// approve a change. The prefix can never begin a userauth payload or an
-// SSHSIG blob, and phonekeyd refuses signing requests that are neither.
-func AuthMessage(nonce string) []byte {
-	return []byte("phonekey-auth-v1\n" + nonce)
+// AuthMessage is what each key of a Proof signs: what the proof is for, its
+// nonce, and all of its keys (in authorized_keys format, without comments),
+// so that it can't be used for anything else or carry keys that didn't sign
+// along. The prefix can never begin a userauth payload or an SSHSIG blob, and
+// phonekeyd refuses signing requests that are neither.
+func AuthMessage(purpose, nonce string, keys []string) []byte {
+	return []byte("phonekey-auth-v2\n" + purpose + "\n" + nonce + "\n" + strings.Join(keys, "\n"))
 }
+
+// What a Proof is for. Approvals name what they approve.
+const (
+	PurposeLogin   = "login"
+	PurposePair    = "pair"
+	PurposeAddKeys = "add keys"
+)
+
+// PurposeApprovePairing approves registering the keys of the proof with the
+// given nonce.
+func PurposeApprovePairing(nonce string) string { return "approve pairing " + nonce }
+
+func PurposeRemovePasskey(fingerprint string) string { return "remove passkey " + fingerprint }
+
+func PurposeApproveEnrollment(id string) string { return "approve enrollment " + id }
 
 type NonceResponse struct {
 	Nonce string `json:"nonce"`
 }
 
 // Proof shows that whoever sends it holds a passkey right now: every key the
-// page derives from the passkey signs AuthMessage(Nonce). A Proof
+// page derives from the passkey signs AuthMessage. Depending on its purpose,
+// a Proof
 //   - logs in, with the passkey's most preferred registered key;
 //   - approves a change to the registered keys or dev boxes, if one of its
 //     keys is registered, so a session cookie alone isn't enough;
